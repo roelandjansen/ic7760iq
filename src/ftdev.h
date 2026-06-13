@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // ftdev.h  --  IC-7760 FT60x bridge: open, session config, async I/Q engine.
 //
 // Encapsulates the FT60x SuperSpeed-FIFO transport for the IC-7760 I/Q bridge

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // ring.h  --  lock-free single-producer / single-consumer byte ring.
 //
 // The USB event thread is the sole producer (I/Q completion callbacks); the

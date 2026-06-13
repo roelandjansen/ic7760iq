@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // civ.h  --  IC-7760 CI-V helpers over the FT60x bridge.
 //
 // Thin layer over ftdev_civ(): activation, band select, frequency/mode set,

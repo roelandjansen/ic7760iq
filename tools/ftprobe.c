@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // ftprobe.c  --  replay the captured EP0 preamble, then test the 0x01 write.
 //
 // From the usbmon capture, before the first successful 0x01 descriptor write,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // main.c  --  IC-7760 I/Q CLI (M3).
 //
 // Starts the ftdev async engine feeding an SPSC ring, drains the ring on the

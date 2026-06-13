@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // iqcheck.c  --  sideband / sanity check for an IC-7760 raw I/Q dump.
 //
 // Reads interleaved int16 little-endian I,Q samples (as written by

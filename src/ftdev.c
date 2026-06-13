@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Roeland (PA3MET)
 // ftdev.c  --  IC-7760 FT60x bridge transport implementation.
 //
 // Design notes
