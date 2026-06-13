@@ -1,0 +1,14 @@
+This project is licensed under the GNU General Public License v3.0.
+
+The full license text is NOT bundled here to avoid transcription error.
+Fetch the canonical copy into this file (rename to LICENSE) with:
+
+    curl -sL https://www.gnu.org/licenses/gpl-3.0.txt -o LICENSE
+
+or:
+
+    wget -O LICENSE https://www.gnu.org/licenses/gpl-3.0.txt
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Copyright (C) 2026 Roeland (PA3MET)

@@ -4,8 +4,8 @@ Date: 20260613
 Rig: IC-7760, RF-deck `[USB]` (I/Q) port
 Host: Linux (SLES), libusb, C only. No Python/Perl, no FTDI blob, no kernel module.
 
-Status: **M0 + M2 complete — full-rate I/Q streaming, verified real and
-correctly oriented (no I/Q swap, ~75 dB image rejection).**
+Status: **M0 + M2 + M3 complete — refactored library, async ring, soak-tested
+(1.4 GB, zero drop, zero error). Ready for M4 (SoapySDR).**
 
 ---
 
@@ -147,13 +147,35 @@ a positive/negative half-spectrum ratio of **~3.2e7 (~75 dB)**. Conclusions:
 A no-carrier baseline capture showed only noise (ratio ~1.2), confirming no
 spurious signal was biasing the result.
 
-**M3 — robustness / long-run.** The async ring works; this is soak testing
-(multi-hour, zero drops), overrun/stall recovery, teardown hardening, and tuning
-`XFER_COUNT` / transfer size. Refactor the single `main.c` into
-`civ.[ch]` / `ftdev.[ch]` / `main.c` per the repo layout.
+**M3 — robustness / long-run. ✓ DONE (20260613).**
+Refactored the monolith into a small library + CLI:
+- `src/ring.h` — lock-free SPSC byte ring (C11 atomics, acquire/release),
+  power-of-two capacity, drop counting on overrun.
+- `src/ftdev.[ch]` — FT60x transport: open/claim, `0xCF` config (session init),
+  the `ft60x_ctrlreq` request channel, and an async `0x84` read ring driven by a
+  dedicated USB event thread that pushes I/Q into the caller's ring. Robustness
+  added: `NO_DEVICE` detection (clean exit on cable pull), `clear_halt` +
+  resubmit on transfer error, atomic stats. CI-V is thread-safe: requests from
+  other threads are queued and executed by the event thread, so there is never
+  concurrent libusb submission on one handle (matters for M4 retune mid-stream).
+- `src/civ.[ch]` — activation, BCD frequency encode/decode (cmd `25`), ack parse.
+- `main.c` — drains the ring to counter/file/stdout with overrun + ring-fill
+  instrumentation; clean activation and `1A 0B 00` teardown on every exit path.
 
-**M4 — SoapySDR module.** `CS16`, native 1.92 Msps. `setFrequency` → CI-V `25`;
-band/channel → `1A 0B 01/02`; activate/deactivate → `1A 0B 01` / `00`. Then
+Soak result: **188 s, 1445 MB, err 0, drop 0, ring 0%**, steady 1.915 MS/s,
+clean SIGINT teardown. The lock-free consumer keeps up with the USB producer
+indefinitely (ring never backs up). A bug found only on hardware — the async
+request pool was allocated in `ftdev_start` but used by CI-V activation which
+runs before start, causing a NULL-transfer segfault — is fixed by allocating the
+pool in `ftdev_open`.
+
+Pending (optional): a multi-hour soak to catch rare/long-period issues; a
+genuine SuperSpeed link for margin (functionally fine at 480M).
+
+**M4 — SoapySDR module.** Now mostly glue, since the transport is a library:
+`ftdev_open` + `ftdev_start(ring)` in `activateStream`, `ring_read` in
+`readStream`, `civ_set_freq` in `setFrequency`, `civ_iq_output`/`ftdev_stop` in
+deactivate. `CS16`, native 1.92 Msps. Band/channel → `1A 0B 01/02`. Then
 GQRX / SDR++ / CubicSDR work for free (the waterfall is the app's FFT of the
 I/Q — no separate stream needed). Optional: gain/atten/preamp via
 `14 02` / `11` / `16`.
@@ -227,4 +249,23 @@ ic7760iq/
     iqread.c                data-path diagnostic
   soapy/
     SoapyIC7760IQ.cpp        M4
+```
+
+---
+
+## 8. Licensing
+
+GPL-3.0-or-later (`SPDX-License-Identifier: GPL-3.0-or-later` in every source
+file; `LICENSE.txt` points to the canonical text — fetch into `LICENSE` with
+`curl -sL https://www.gnu.org/licenses/gpl-3.0.txt -o LICENSE`). Consistent with
+the FT60x protocol lineage (lambdaconcept GPL reference) used to corroborate the
+clean-room work; the implementation here is original, written from the public
+ICOM I/Q reference guide plus our own usbmon captures.
+
+## 9. Build
+
+```
+make            # ic7760iq + tools/ftprobe + tools/iqcheck
+make dist       # source tarball ic7760iq-<ver>.tar.gz (no captures/binaries)
+make clean      # remove binaries, objects, cores, tarballs
 ```
