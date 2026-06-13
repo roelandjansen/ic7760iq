@@ -1,161 +1,191 @@
-# IC-7760 I/Q over Linux — Build Plan
+# IC-7760 I/Q over Linux — Build Plan & Status
 
 Date: 20260613
-Target rig: IC-7760, RF-deck `[USB]` (I/Q) port
-Host: Linux (SLES), libusb, C only. No Python/Perl. No FTDI binary blob.
+Rig: IC-7760, RF-deck `[USB]` (I/Q) port
+Host: Linux (SLES), libusb, C only. No Python/Perl, no FTDI blob, no kernel module.
+
+Status: **M0 complete — I/Q streaming on Linux at full rate (1.919 MS/s, err 0).**
 
 ---
 
-## 1. Confirmed facts (from public I/Q Reference Guide + live usbmon capture)
+## 1. What is built
 
-Device: `0c26:004b` "IC-7760 SuperSpeed-FIFO Bridge" (Icom Inc.), an FT60x-class
-SuperSpeed FIFO bridge reprogrammed into the ICOM/Prolific `0c26` VID space. This
-is why FTDI's `libftd3xx` ignores it — its match table filters on FTDI's `0403`
-VID. Irrelevant to libusb, which opens by ID.
+Three C tools (libusb-1.0), plus this plan. All build with the supplied Makefile.
 
-Topology: two interfaces.
-
-- Interface 0 — bulk OUT `0x01`, interrupt IN `0x81`. FT60x management/notify.
-  Not required to obtain I/Q (capture proves the stream starts without touching it).
-- Interface 1 — eight bulk endpoints in IN/OUT pairs `0x02/0x82`, `0x03/0x83`,
-  `0x04/0x84`, `0x05/0x85`. The documented three live here. `0x03/0x05/0x83/0x85`
-  are idle (2 frames each in capture). Ignore them.
-
-The three endpoints that matter (all bulk, interface 1):
-
-| Use | Address | Dir |
-|-----|---------|-----|
-| I/Q data | `0x84` | IN  |
-| CI-V acknowledge | `0x82` | IN |
-| CI-V command | `0x02` | OUT |
-
-I/Q format: 1.92 Msps, 16-bit signed, interleaved `I I Q Q` little-endian, one
-complex sample = 4 bytes. Range `0x8000..0x7FFF`. Frame alignment is 4 bytes,
-MSB-first-is-I. Steady payload rate = 1.92e6 * 4 = 7.68 MB/s.
-
-Activation (proven on the wire, not inferred): a single CI-V write on `0x02`.
+**`ic7760iq`** — the working driver POC. Opens the bridge, brings up the FT60x
+session, activates I/Q via CI-V, and drains the I/Q stream with an async
+transfer ring. Counts throughput, or dumps raw interleaved int16 I/Q.
 
 ```
-FE FE B2 E0 1A 0B 01 FD     I/Q output ON, MAIN band
-FE FE B2 E0 1A 0B 02 FD     I/Q output ON, SUB band
-FE FE B2 E0 1A 0B 00 FD     I/Q output OFF (clean stop)
+./ic7760iq            # count: ~7.68 MB/s / 1.919 MS/s, err 0
+./ic7760iq -s         # SUB band
+./ic7760iq -n 5 -d cap.iq   # 5-second raw dump (int16 IIQQ LE)
+./ic7760iq -d -       # stream raw I/Q to stdout
 ```
 
-There is no mandatory FT60x vendor control write to start the data. The
-`40 03 wIndex=8000` control transfer seen in capture is generic D3XX housekeeping,
-not a precondition. CI-V `1A 0B 01` is the switch; `0x84` begins flowing within
-~ms. All other CI-V traffic in the capture is HDSDR's display polling loop
-(`25` freq, `1A 0A` meter, `26` mode, `29`-wrapped reads) and is not needed to
-acquire I/Q.
+**`ftprobe`** — diagnostic. Reads the FT60x chip config (vendor request `0xCF`)
+and prints `FIFOMode`, `ChannelConfig`, `OptionalFeatureSupport` (per-pipe
+notification-vs-scheduled mode), the interface/endpoint layout, and tests an
+`0x01` write in several states. Used to determine the rig is in scheduled mode.
 
-Tuning/retune: standard CI-V. `25` sets frequency, `1A 0B 01/02` selects band.
-Maps directly onto SoapySDR `setFrequency` / channel select.
-
-Kernel binding: `Driver=[none]` on both interfaces. No `ftdi_sio`/`cp210x` grab.
-No detach needed. Clean field for libusb.
+**`iqread`** — diagnostic. Data-path-only: EP0 preamble then a blocking `0x84`
+read, no `0x01`/CI-V. Used to prove the data path needs the concurrent request
+channel (a blocking read alone yields nothing).
 
 ---
 
-## 2. Open items (non-blocking)
+## 2. Confirmed protocol (the hard-won part)
 
-1. **Link speed.** Device enumerated at High Speed (480M) in capture — wrong
-   cable/port/hub. At HS the 7.68 MB/s payload fits but with thin margin. Move to
-   a real USB3 port (Bus 004, 5000M) before trusting throughput numbers.
-2. **Interface 0 role.** Stream starts without it. Confirm it stays unneeded under
-   sustained load and clean teardown; claim it only if a stall appears.
-3. **I/Q sideband sense.** Whether I/Q must be swapped/conjugated to get the
-   spectrum the right way round — determined empirically against a known carrier
-   (M2).
-4. **Burst sizing at SuperSpeed.** When the link comes up at 5G, `wMaxPacketSize`
-   becomes 1024 with a burst companion; size async transfers accordingly.
+Device: `0c26:004b` "IC-7760 SuperSpeed-FIFO Bridge" — an FT60x (FT600-class)
+SuperSpeed FIFO bridge, reprogrammed by ICOM into the Prolific/ICOM `0c26` VID
+space. FTDI's `libftd3xx` ignores it (filters on FTDI's `0403` VID); irrelevant
+to libusb, which opens by ID. Kernel binds nothing (`Driver=[none]`), so no
+unbinding needed.
 
----
+Two interfaces:
+- **Interface 0** — bulk OUT `0x01` (FT60x request/"session list" descriptors),
+  interrupt IN `0x81` (**unused** on this rig). Must be claimed.
+- **Interface 1** — eight bulk endpoints (4 channels). Used: `0x02/0x82` CI-V,
+  `0x84` I/Q. `0x03/0x05/0x83/0x85` idle. Must be claimed.
 
-## 3. Architecture decision
+Chip config (read via vendor `0xCF`, DIR_IN, wValue=1 — this read also serves as
+session init): `FIFOMode=0x01` (600 mode), `ChannelConfig=0x00` (4 channels),
+`OptionalFeatureSupport=0x0000` → **all pipes scheduled mode** (no `0x81`
+notification path needed).
 
-C + libusb-1.0 userspace. No kernel module (no reason to go kernel-side for a
-vendor bulk reader). No `libftd3xx` (closed blob, wrong VID anyway). The GPL3
-`ft60x` reverse-engineering project is **reference only** — read it to understand
-generic FT60x behaviour, implement fresh from observed wire facts + the public
-ICOM doc. Keeps the result clean and unencumbered.
+I/Q format on `0x84`: 1.92 Msps, int16 signed, interleaved `I I Q Q`
+little-endian, 4 B/complex sample. Steady rate 7.68 MB/s.
 
-End target: a SoapySDR module (`CS16`, native 1.92 Msps) so GQRX / SDR++ /
-CubicSDR work for free. Sits alongside kappanhang as a sibling C project.
+Request descriptor on `0x01` (`ft60x_ctrlreq`, 20 bytes packed LE):
+```
+u32 idx ;  u8 pipe ;  u8 cmd ;  u8 unk1 ;  u8 unk2 ;  u32 len ;  u32 unk4 ;  u32 unk5
+```
+`idx` increments per request; `cmd=1` = read; `len` = bytes wanted
+(`0x10000`=64 KB for I/Q, `0x40`=64 B for a CI-V ack).
 
----
+CI-V activation (over the bridge `0x02`, or out-of-band on the control port):
+```
+FE FE B2 E0 1A 0B 01 FD   I/Q ON, MAIN
+FE FE B2 E0 1A 0B 02 FD   I/Q ON, SUB
+FE FE B2 E0 1A 0B 00 FD   I/Q OFF
+```
+Frames padded with `FF` to a 4-byte multiple. Ack on `0x82`:
+`FE FE E0 B2 FB FD ..` (OK) / `.. FA ..` (NG).
 
-## 4. Milestones
+### The two non-obvious requirements (these cost the most time)
 
-### M0 — Activation + drain POC  ← delivered with this plan
-Goal: prove we can start the stream from Linux, drain `0x84`, stop cleanly.
-- open `0c26:004b`, claim interface 1
-- send `1A 0B 01`, drain `0x84` async, count bytes/samples, report rate
-- SIGINT → send `1A 0B 00`, cancel, release
-Exit criteria: sustained counter reads ~7.68 MB/s / 1.92 MS/s with no error spam;
-`1A 0B 00` on exit leaves the rig in a clean state (re-runnable without power
-cycle).
+1. **Concurrency.** The `0x01` read-request must be posted **while a bulk read on
+   the target pipe is already submitted and pending** — not sequentially. A
+   request with no matching read outstanding NAKs and the `0x01` write times out.
+   This is why every "request then read" / "read then request" single-threaded
+   attempt failed. The fix is async: submit the `0x84` (or `0x82`) read, then
+   post the `0x01` request while it is in flight. The Windows D3XX driver does
+   exactly this; the usbmon capture shows the data read pending when the request
+   is written.
 
-### M1 — Raw capture to file
-Goal: dump raw interleaved int16 I/Q to disk for offline inspection.
-- same path as M0 with `-d FILE`
-- fixed-duration capture (`-n SECONDS`) for repeatable artifacts
-Exit criteria: a known-length `.iq` file whose size matches duration * 7.68 MB/s
-within tolerance.
+2. **Async request posting.** The `0x01` request issued from inside an I/Q
+   completion callback must itself be **asynchronous**. A synchronous
+   `libusb_bulk_transfer` called from within `libusb_handle_events` returns
+   `LIBUSB_ERROR_BUSY`. The driver keeps a small pool of async request transfers
+   and submits them fire-and-forget from the callback.
 
-### M2 — Spectral sanity / sideband
-Goal: confirm the data is real I/Q and get sideband sense right.
-- tune rig to a clean carrier (e.g. WWV/known beacon or a signal generator)
-- offline FFT of the `.iq` file; verify the tone lands at the expected offset
-- determine whether I/Q swap or conjugate is needed; record the fixup
-Exit criteria: documented, reproducible spectrum with the carrier at the correct
-bin and known sideband orientation.
+### Things that turned out NOT to matter
 
-### M3 — Async, robust, long-run
-Goal: sustained capture with no overruns over hours.
-- transfer ring (N async transfers kept in flight), zero-copy to a SPSC ring
-- handle short/zero-length packets, resubmit discipline, error/stall recovery
-- correct teardown on signal and on USB error
-Exit criteria: multi-hour run, zero dropped transfers, stable rate, clean exit.
-
-### M4 — SoapySDR module
-Goal: expose as a Soapy device.
-- `SoapySDR::Device` subclass, stream format `CS16`, rate 1.92 Msps fixed
-- `setFrequency` → CI-V `25`; channel/band → `1A 0B 01/02`
-- activate/deactivate stream → `1A 0B 01` / `1A 0B 00`
-- map gain/atten/preamp later (optional) via `14 02` / `11` / `16`
-Exit criteria: GQRX/SDR++ opens the device, shows the band, retunes correctly.
+- **Link speed.** The rig enumerates at High Speed (480M); D3XX/HDSDR also ran at
+  480M in the capture and worked. 480M is sufficient for 7.68 MB/s. SuperSpeed is
+  a throughput-margin nicety, not a functional requirement. (See §5.)
+- **The `0x81` interrupt endpoint** — unused in scheduled mode.
+- **The EP0 `0x03 / wIndex=0x8X00` vendor transfers** (`00142301` etc.) — D3XX
+  housekeeping, not required to stream. Only the `0xCF` config read matters.
+- **The per-pipe `00`/`03` and enumeration records on `0x01`** — D3XX session
+  bookkeeping; not required for the scheduled-mode read flow used here.
 
 ---
 
-## 5. CI-V framing rules (for the control path)
-
-Every OUT frame is padded with `FF` to a multiple of 4 bytes (matches every
-command in the capture). `1A 0B 0x` and the `25`/`26` reads observed:
+## 3. Driver architecture (as built)
 
 ```
-FE FE B2 E0 1A 0B 01 FD            8 bytes, already mult-of-4, no pad
-FE FE B2 E0 25 00 FD FF            7 payload -> 1x FF pad
+open 0c26:004b
+claim interface 0 (mgmt) and interface 1 (data)
+get_config via 0xCF                     # session init
+CI-V: submit async 0x82 read → post 0x01 request(0x82,len=0x40)
+      → send 1A 0B 01 on 0x02 → pump events → read FB ack
+I/Q ring (XFER_COUNT=8 async reads on 0x84, each 64 KB):
+  on submit/completion: post async 0x01 request(0x84, len=0x10000)
+  count / dump payload
+shutdown: cancel ring, send 1A 0B 00, release
 ```
 
-Acks arrive on `0x82`: `FE FE E0 B2 FB FD ..` (OK) / `.. FA ..` (NG). For pure RX
-they can be ignored, but drain `0x82` so it does not stall.
+Synchronous CI-V at setup; fully async I/Q via libusb event loop. The request
+pool (`REQ_POOL=16`) decouples request posting from the event context.
 
 ---
 
-## 6. Repo layout (proposed)
+## 4. Remaining milestones
+
+**M2 — spectral / sideband check.** Dump against a known carrier
+(`./ic7760iq -n 5 -d cap.iq`), FFT offline, confirm the tone lands at the
+expected offset and determine whether I/Q must be swapped/conjugated for correct
+sideband sense. Record the fixup.
+
+**M3 — robustness / long-run.** The async ring works; this is soak testing
+(multi-hour, zero drops), overrun/stall recovery, teardown hardening, and tuning
+`XFER_COUNT` / transfer size. Refactor the single `main.c` into
+`civ.[ch]` / `ftdev.[ch]` / `main.c` per the repo layout.
+
+**M4 — SoapySDR module.** `CS16`, native 1.92 Msps. `setFrequency` → CI-V `25`;
+band/channel → `1A 0B 01/02`; activate/deactivate → `1A 0B 01` / `00`. Then
+GQRX / SDR++ / CubicSDR work for free. Optional: gain/atten/preamp via
+`14 02` / `11` / `16`.
+
+---
+
+## 5. Port / cable recommendation
+
+The rig currently negotiates **High Speed (480M)**, which works but leaves no
+engineered margin (7.68 MB/s payload on a ~480 Mbps half-duplex bus). For M3
+soak testing and headroom, get it onto a genuine SuperSpeed link:
+
+- **Cable.** Use a true **USB 3.0 type-B** cable (the taller connector with the
+  extra SuperSpeed contact block) — ICOM's supplied cable, or any "USB 3.0 B"
+  cable. A plain USB-2 B cable caps at 480M regardless of port. (The existing
+  cable does negotiate SuperSpeed to the Windows/HDSDR side, so it is likely
+  fine — the limiter has been the host port.)
+- **Port.** On this host, **Bus 001 is a 480M-only controller** — every physical
+  socket wired to it tops out at High Speed. The SuperSpeed controllers are
+  **Bus 002 (5000M)** and **Bus 004 (10000M)**. Plug the rig directly into a
+  motherboard SuperSpeed socket (blue tongue, or marked `SS` / `10`), **not**
+  through an intermediate USB-2 hub (a hub in the path forces 480M on everything
+  downstream).
+- **Find a SuperSpeed socket empirically.** A USB3 stick that enumerates under
+  Bus 002/004 at 5000M in `lsusb -t` marks a real SuperSpeed port — use that
+  socket for the rig. The mass-storage device already on Bus 002 identifies one
+  working SuperSpeed socket.
+- **Verify.** After moving, `lsusb -t` should show the bridge at **5000M** under
+  Bus 002 or Bus 004 (and `lsusb -v -d 0c26:004b` will then show
+  `wMaxPacketSize 1024` with a SuperSpeed burst companion, vs 512 at High Speed).
+- **If it still enumerates at 480M** in a confirmed SuperSpeed socket with a
+  confirmed USB3 cable: the limit is the rig's USB3 PHY or a BIOS xHCI / USB
+  legacy setting. Functionally fine for I/Q (480M suffices), so this is optional.
+- **VM note.** USB3 passthrough to a VM frequently downgrades to 2.0; capture and
+  test on the native host for a true SuperSpeed link.
+
+---
+
+## 6. Repo layout (proposed for M3)
 
 ```
 ic7760iq/
   README.md
-  ic7760iq-buildplan.md      this file
-  src/
-    civ.c  civ.h             CI-V frame build/send, 4-byte padding
-    iqdev.c iqdev.h          libusb open/claim/start/stop/read
-    main.c                   POC CLI (counter / dump)
-  soapy/                     M4
-    SoapyIC7760IQ.cpp
+  ic7760iq-buildplan.md     this file
   Makefile
+  src/
+    ftdev.c ftdev.h         open/claim, 0xCF config, ft60x_ctrlreq, async ring
+    civ.c   civ.h           CI-V frame build/send, activation
+    main.c                  CLI (count / dump)
+  tools/
+    ftprobe.c               config / mode diagnostic
+    iqread.c                data-path diagnostic
+  soapy/
+    SoapyIC7760IQ.cpp        M4
 ```
-
-The M0 POC is a single `main.c` + `Makefile`; it gets refactored into the
-`civ`/`iqdev` split at M3.
