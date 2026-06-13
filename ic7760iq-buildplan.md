@@ -4,7 +4,8 @@ Date: 20260613
 Rig: IC-7760, RF-deck `[USB]` (I/Q) port
 Host: Linux (SLES), libusb, C only. No Python/Perl, no FTDI blob, no kernel module.
 
-Status: **M0 complete — I/Q streaming on Linux at full rate (1.919 MS/s, err 0).**
+Status: **M0 + M2 complete — full-rate I/Q streaming, verified real and
+correctly oriented (no I/Q swap, ~75 dB image rejection).**
 
 ---
 
@@ -31,6 +32,16 @@ notification-vs-scheduled mode), the interface/endpoint layout, and tests an
 **`iqread`** — diagnostic. Data-path-only: EP0 preamble then a blocking `0x84`
 read, no `0x01`/CI-V. Used to prove the data path needs the concurrent request
 channel (a blocking read alone yields nothing).
+
+**`iqcheck`** — M2 sideband/sanity checker (libm only, no libusb). Reads a raw
+int16 IIQQ dump, runs a radix-2 FFT, reports the peak offset (signed) and
+positive/negative half-spectrum power. Optional search-window arg constrains the
+peak search near an expected offset.
+
+```
+./iqcheck cap.iq                 # whole-span peak
+./iqcheck cap.iq 65536 20        # restrict peak search to +/- 20 kHz of centre
+```
 
 ---
 
@@ -123,10 +134,18 @@ pool (`REQ_POOL=16`) decouples request posting from the event context.
 
 ## 4. Remaining milestones
 
-**M2 — spectral / sideband check.** Dump against a known carrier
-(`./ic7760iq -n 5 -d cap.iq`), FFT offline, confirm the tone lands at the
-expected offset and determine whether I/Q must be swapped/conjugated for correct
-sideband sense. Record the fixup.
+**M2 — spectral / sideband check. ✓ DONE (20260613).**
+Verified with a tune carrier at a known +10 kHz offset (I/Q centre 14.260,
+carrier 14.270). `iqcheck` reported the peak at **+9990 Hz (POSITIVE side)** with
+a positive/negative half-spectrum ratio of **~3.2e7 (~75 dB)**. Conclusions:
+- The stream is real, correctly-formed complex I/Q.
+- **Sideband sense is correct — no I/Q swap or conjugation needed.** The raw
+  `I I Q Q` order the device sends is already conventional (a +offset carrier
+  appears at +offset).
+- Image rejection ~75 dB — the rig's I/Q balance is excellent; no software image
+  correction required.
+A no-carrier baseline capture showed only noise (ratio ~1.2), confirming no
+spurious signal was biasing the result.
 
 **M3 — robustness / long-run.** The async ring works; this is soak testing
 (multi-hour, zero drops), overrun/stall recovery, teardown hardening, and tuning
@@ -135,7 +154,8 @@ sideband sense. Record the fixup.
 
 **M4 — SoapySDR module.** `CS16`, native 1.92 Msps. `setFrequency` → CI-V `25`;
 band/channel → `1A 0B 01/02`; activate/deactivate → `1A 0B 01` / `00`. Then
-GQRX / SDR++ / CubicSDR work for free. Optional: gain/atten/preamp via
+GQRX / SDR++ / CubicSDR work for free (the waterfall is the app's FFT of the
+I/Q — no separate stream needed). Optional: gain/atten/preamp via
 `14 02` / `11` / `16`.
 
 ---
@@ -172,7 +192,26 @@ soak testing and headroom, get it onto a genuine SuperSpeed link:
 
 ---
 
-## 6. Repo layout (proposed for M3)
+## 6. Note: the rig's own spectrum-scope waveform (separate from I/Q)
+
+Distinct from the I/Q-derived waterfall (which any SDR app computes from the
+stream for free), the IC-7760's *internal* scope-waveform data — the pre-computed
+bin array the rig renders on its own display — is, on ICOM rigs that expose it,
+delivered over the **CI-V control path** (the `cdc_acm` control port, e.g.
+`/dev/IC7760A`), not over this I/Q bridge. It uses the `27`-series CI-V scope
+commands (`27 00` waveform output), enabled by a CI-V command and then read as a
+continuous stream of CI-V data frames.
+
+Not documented in the I/Q reference guide (it is not part of the I/Q port). To
+pursue it: consult the **full IC-7760 CI-V reference manual** for command `27`
+and its subcommands; if present, build a small CI-V scope reader on the control
+port, independent of the I/Q driver. Lower fidelity than the I/Q-derived
+waterfall (rig display resolution, pre-windowed/averaged), but matches the front
+panel and can cover spans the 1.66 MHz I/Q window cannot.
+
+---
+
+## 7. Repo layout (proposed for M3)
 
 ```
 ic7760iq/

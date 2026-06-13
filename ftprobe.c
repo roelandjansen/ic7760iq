@@ -55,8 +55,8 @@ static void try_write01(libusb_device_handle *h, uint8_t pipe, const char *label
 	memset(&req, 0, sizeof(req));
 	req.idx = 1; req.pipe = pipe; req.cmd = 1; req.len = 0x10000;
 	rc = libusb_bulk_transfer(h, 0x01, (unsigned char *)&req, sizeof(req), &sent, 1000);
-	printf("  >> write 0x01 (pipe %02x): rc=%d (%s) sent=%d\n",
-		pipe, rc, libusb_error_name(rc), sent);
+	printf("  >> write 0x01 (pipe %02x, %s): rc=%d (%s) sent=%d\n",
+		pipe, label, rc, libusb_error_name(rc), sent);
 }
 
 int main(void)

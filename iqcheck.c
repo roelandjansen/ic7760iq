@@ -64,10 +64,13 @@ static void fft(double *re, double *im, int n)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s cap.iq [fft_size]\n", argv[0]);
+		fprintf(stderr, "usage: %s cap.iq [fft_size] [search_kHz]\n"
+			"  search_kHz: if given, only look for the peak within\n"
+			"              +/- that many kHz of centre (ignores DC bin)\n", argv[0]);
 		return 2;
 	}
 	int n = (argc > 2) ? atoi(argv[2]) : 65536;
+	double search_khz = (argc > 3) ? atof(argv[3]) : 0.0;	// 0 = whole span
 	if (n & (n - 1)) { fprintf(stderr, "fft_size must be power of 2\n"); return 2; }
 
 	FILE *f = fopen(argv[1], "rb");
@@ -103,23 +106,34 @@ int main(int argc, char **argv)
 
 	// Find peak bin and accumulate half-spectrum power.
 	// Bins 0..n/2-1 are positive offsets, n/2..n-1 are negative (wrap).
+	// If search_khz > 0, restrict the peak search to +/- that window.
+	double binhz = SAMPLE_RATE / n;
+	int win_bins = (search_khz > 0.0) ? (int)(search_khz * 1000.0 / binhz) : 0;
+
 	int peak = 0;
 	double peakmag = -1.0, ppos = 0.0, pneg = 0.0;
 	for (int k = 0; k < n; k++) {
 		double mag = re[k] * re[k] + im[k] * im[k];
-		if (mag > peakmag) { peakmag = mag; peak = k; }
-		if (k == 0) continue;
+		if (k == 0) continue;	// skip DC
 		if (k < n / 2) ppos += mag; else pneg += mag;
+
+		if (win_bins > 0) {
+			// signed bin distance from centre
+			int off = (k < n / 2) ? k : (k - n);
+			if (off < -win_bins || off > win_bins) continue;
+		}
+		if (mag > peakmag) { peakmag = mag; peak = k; }
 	}
 
 	// Signed frequency of the peak bin.
-	double binhz = SAMPLE_RATE / n;
 	double peak_off = (peak < n / 2) ? (peak * binhz)
 					 : ((peak - n) * binhz);
 
 	printf("file            : %s\n", argv[1]);
 	printf("fft size        : %d  (bin = %.1f Hz)\n", n, binhz);
 	printf("sample rate     : %.0f Hz\n", SAMPLE_RATE);
+	if (win_bins > 0)
+		printf("search window   : +/- %.1f kHz (%d bins)\n", search_khz, win_bins);
 	printf("peak bin        : %d\n", peak);
 	printf("peak offset     : %+.1f Hz  (%+.3f kHz from centre)\n",
 		peak_off, peak_off / 1000.0);
