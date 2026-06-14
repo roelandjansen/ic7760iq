@@ -1,0 +1,8 @@
+*.o
+*.iq
+/ic7760iq
+/tools/ftprobe
+/tools/iqcheck
+core
+core.*
+*.tar.gz
