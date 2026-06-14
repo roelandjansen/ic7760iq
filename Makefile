@@ -2,6 +2,7 @@
 # IC-7760 I/Q Linux driver
 
 CC      ?= cc
+CXX     ?= c++
 CFLAGS  ?= -O2 -Wall -Wextra
 CFLAGS  += $(shell pkg-config --cflags libusb-1.0 2>/dev/null)
 LDLIBS  := $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0) -lpthread
@@ -12,14 +13,48 @@ DISTNAME := $(PKG)-$(VERSION)
 
 OBJ = src/ftdev.o src/civ.o main.o
 
+#
+# SoapySDR module (built by `make soapy`, not part of the default `all`,
+# since it needs SoapySDR-devel which the base driver does not).
+#
+# Plain cc/c++ rule, no cmake: flags come from pkg-config SoapySDR, the C++
+# module reuses the already-built src/ftdev.o and src/civ.o, and the C ring
+# shim is compiled as C (ring.h uses C11 _Atomic, which is not valid C++).
+#
+
+SOAPY_MOD   := soapy/libSoapyIC7760IQ.so
+SOAPY_CXXFLAGS := $(shell pkg-config --cflags SoapySDR 2>/dev/null) -Isrc
+SOAPY_LIBS  := $(shell pkg-config --libs SoapySDR 2>/dev/null) \
+               $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0) -lpthread
+
+# Build the module as part of `all` when SoapySDR-devel is present; otherwise
+# `all` builds just the driver + tools (and `make soapy` reports it's missing).
+SOAPY_PRESENT := $(shell pkg-config --exists SoapySDR 2>/dev/null && echo yes)
+ifeq ($(SOAPY_PRESENT),yes)
+SOAPY_ALL := $(SOAPY_MOD)
+endif
+
+# Install dir. SoapySDRUtil reports the module search paths (the dir need not
+# exist yet); take the first system path, skipping /usr/local. The trailing dir
+# is the SoapySDR ABI string (e.g. modules0.8-3), not a hardcoded version.
+SOAPY_MODDIR := $(shell SoapySDRUtil --info 2>/dev/null \
+                | awk '/Search path/ && !/\/usr\/local\// {print $$3; exit}')
+# Fallback if SoapySDRUtil is unavailable: build the path from libdir + ABI.
+ifeq ($(SOAPY_MODDIR),)
+SOAPY_ABI := $(shell pkg-config --variable=ABI_VERSION SoapySDR 2>/dev/null)
+SOAPY_LIBDIR := $(shell pkg-config --variable=libdir SoapySDR 2>/dev/null)
+SOAPY_MODDIR := $(SOAPY_LIBDIR)/SoapySDR/modules$(SOAPY_ABI)
+endif
+
 # Files that go into a source distribution tarball.
 DIST_FILES = \
 	README.md ic7760iq-buildplan.md LICENSE.txt Makefile .gitignore \
 	main.c \
 	src/ftdev.c src/ftdev.h src/civ.c src/civ.h src/ring.h \
-	tools/ftprobe.c tools/iqcheck.c
+	tools/ftprobe.c tools/iqcheck.c \
+	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h
 
-all: $(PKG) tools/ftprobe tools/iqcheck
+all: $(PKG) tools/ftprobe tools/iqcheck $(SOAPY_ALL)
 
 $(PKG): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
@@ -36,10 +71,41 @@ tools/ftprobe: tools/ftprobe.c
 tools/iqcheck: tools/iqcheck.c
 	$(CC) $(CFLAGS) -o $@ $< -lm
 
+#
+# Soapy module. -fPIC on the reused C objects is required for the shared lib;
+# build dedicated PIC copies so the static driver/tools are unaffected.
+#
+
+soapy/ftdev.pic.o: src/ftdev.c src/ftdev.h src/civ.h src/ring.h
+	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
+
+soapy/civ.pic.o: src/civ.c src/civ.h src/ftdev.h
+	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
+
+soapy/ring_shim.pic.o: soapy/ring_shim.c src/ring.h
+	$(CC) $(CFLAGS) -fPIC -Isrc -c -o $@ $<
+
+soapy/module.pic.o: soapy/SoapyIC7760IQ.cpp soapy/ring_shim.h src/ftdev.h src/civ.h
+	$(CXX) -O2 -Wall -fPIC $(SOAPY_CXXFLAGS) -c -o $@ $<
+
+$(SOAPY_MOD): soapy/module.pic.o soapy/ring_shim.pic.o soapy/ftdev.pic.o soapy/civ.pic.o
+	$(CXX) -shared -o $@ $^ $(SOAPY_LIBS)
+
+soapy:
+	@pkg-config --exists SoapySDR 2>/dev/null || { \
+		echo "SoapySDR development files not found (install soapy-sdr-devel)"; exit 1; }
+	@$(MAKE) $(SOAPY_MOD)
+
+install-soapy: $(SOAPY_MOD)
+	@test -n "$(SOAPY_MODDIR)" || { echo "SoapySDR not found via pkg-config"; exit 1; }
+	install -d "$(SOAPY_MODDIR)"
+	install -m 0755 $(SOAPY_MOD) "$(SOAPY_MODDIR)/"
+	@echo "installed $(SOAPY_MOD) -> $(SOAPY_MODDIR)"
+
 # Source distribution tarball. Includes LICENSE if it has been fetched.
 dist: $(DIST_FILES)
 	@rm -rf $(DISTNAME)
-	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools
+	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \
 		cp $$f $(DISTNAME)/$$f; \
@@ -51,8 +117,9 @@ dist: $(DIST_FILES)
 
 clean:
 	rm -f $(PKG) $(OBJ) tools/ftprobe tools/iqcheck
+	rm -f $(SOAPY_MOD) soapy/*.pic.o
 	rm -f core core.*
 	rm -f *.tar.gz
 	rm -rf $(DISTNAME)
 
-.PHONY: all dist clean
+.PHONY: all soapy install-soapy dist clean

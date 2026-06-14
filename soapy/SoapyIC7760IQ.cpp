@@ -49,12 +49,10 @@ extern "C" {
 #define XFER_SIZE		65536		// 64 KiB, multiple of 512
 
 //
-// band argument: "main" (default) -> CI-V band 0 / I/Q mode 1
-//                "sub"            -> CI-V band 1 / I/Q mode 2
+// band argument: "main" (default) -> CI-V band 0, I/Q mode 1
+//                "sub"            -> CI-V band 1, I/Q mode 2
+// band_ holds 0/1; the I/Q-output mode is simply band_ + 1.
 //
-
-static int band_civ(int band) { return band; }		// 0/1 for civ_set_freq
-static int band_iqmode(int band) { return band + 1; }	// 1/2 for civ_iq_output
 
 /***********************************************************************
  * Device class
@@ -85,7 +83,7 @@ public:
 		}
 
 		// Seed the cached centre from the rig so the first readout is honest.
-		uint64_t f = civ_get_freq(dev_, band_civ(band_));
+		uint64_t f = civ_get_freq(dev_, band_);
 		center_hz_ = f ? (double)f : IQ_CENTER_DEFAULT_HZ;
 
 		running_ = false;
@@ -188,7 +186,7 @@ public:
 		if (running_) return 0;
 
 		// Activate I/Q first (so the rig is streaming), then spin up the ring.
-		if (civ_iq_output(dev_, band_iqmode(band_)) != 0)
+		if (civ_iq_output(dev_, band_ + 1) != 0)
 			return SOAPY_SDR_STREAM_ERROR;
 
 		if (ftdev_start(dev_, ring_, XFER_COUNT, XFER_SIZE) != 0) {
@@ -314,7 +312,7 @@ public:
 		const SoapySDR::Kwargs &) override
 	{
 		(void)direction; (void)channel;
-		if (civ_set_freq(dev_, band_civ(band_), (uint64_t)(frequency + 0.5)) != 0)
+		if (civ_set_freq(dev_, band_, (uint64_t)(frequency + 0.5)) != 0)
 			throw std::runtime_error("civ_set_freq failed");
 		center_hz_ = frequency;
 	}
