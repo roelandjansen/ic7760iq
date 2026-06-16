@@ -150,7 +150,10 @@ soapy:
 		echo "SoapySDR development files not found (install soapy-sdr-devel)"; exit 1; }
 	@$(MAKE) $(SOAPY_MOD)
 
-install-soapy: $(SOAPY_MOD)
+install-soapy:
+	@test -f "$(SOAPY_MOD)" || { \
+		echo "$(SOAPY_MOD) not built; run 'make soapy' first (unprivileged)"; \
+		exit 1; }
 	@test -n "$(SOAPY_MODDIR)" || { echo "SoapySDR not found via pkg-config"; exit 1; }
 	install -d "$(SOAPY_MODDIR)"
 	install -m 0755 $(SOAPY_MOD) "$(SOAPY_MODDIR)/"
@@ -180,7 +183,10 @@ soapy-net:
 		echo "SoapySDR development files not found (install soapy-sdr-devel)"; exit 1; }
 	@$(MAKE) $(SOAPYNET_MOD)
 
-install-soapy-net: $(SOAPYNET_MOD)
+install-soapy-net:
+	@test -f "$(SOAPYNET_MOD)" || { \
+		echo "$(SOAPYNET_MOD) not built; run 'make soapy-net' first (unprivileged)"; \
+		exit 1; }
 	@test -n "$(SOAPY_MODDIR)" || { echo "SoapySDR not found via pkg-config"; exit 1; }
 	install -d "$(SOAPY_MODDIR)"
 	install -m 0755 $(SOAPYNET_MOD) "$(SOAPY_MODDIR)/"
