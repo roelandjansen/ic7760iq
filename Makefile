@@ -63,12 +63,12 @@ DIST_FILES = \
 	README.md ic7760iq-buildplan.md LICENSE.txt Makefile .gitignore \
 	main.c \
 	src/ftdev.c src/ftdev.h src/civ.c src/civ.h src/ring.h \
-	tools/ftprobe.c tools/iqcheck.c \
+	tools/ftprobe.c tools/iqcheck.c tools/iqnet.c \
 	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h \
 	net/include/iq_wire.h net/include/iq_frame.h net/src/iq_frame.c \
 	net/src/hub.c
 
-all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck $(SOAPY_ALL)
+all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
 $(PKG): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
@@ -101,6 +101,13 @@ tools/ftprobe: tools/ftprobe.c
 
 tools/iqcheck: tools/iqcheck.c
 	$(CC) $(CFLAGS) -o $@ $< -lm
+
+#
+# iqnet — hub verification listener. No libusb/libm; links only the shared
+# framing helper. Needs the net headers.
+#
+tools/iqnet: tools/iqnet.c net/src/iq_frame.o net/include/iq_frame.h net/include/iq_wire.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ tools/iqnet.c net/src/iq_frame.o
 
 #
 # Soapy module. -fPIC on the reused C objects is required for the shared lib;
@@ -148,7 +155,7 @@ dist: $(DIST_FILES)
 	@echo "created $(DISTNAME).tar.gz"
 
 clean:
-	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) tools/ftprobe tools/iqcheck
+	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) tools/ftprobe tools/iqcheck tools/iqnet
 	rm -f $(SOAPY_MOD) soapy/*.pic.o
 	rm -f core core.*
 	rm -f *.tar.gz
