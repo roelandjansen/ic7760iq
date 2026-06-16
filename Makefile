@@ -9,9 +9,21 @@ LDLIBS  := $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0) -
 
 PKG     := ic7760iq
 VERSION := 0.3.0
-DISTNAME := $(PKG)-$(VERSION)
+# Unversioned tarball name (snapshot for review); VERSION is stamped inside.
+DISTNAME := $(PKG)
 
 OBJ = src/ftdev.o src/civ.o main.o
+
+#
+# Network hub (built by default — needs only sockets + the shared transport,
+# NO SoapySDR). Reuses the static src/ftdev.o and src/civ.o producer objects;
+# adds the wire framing (net/src/iq_frame.o) and the daemon (net/src/hub.o).
+# net/ sources need both the net headers and src/ (they pull ftdev.h/civ.h).
+#
+
+HUB        := hub
+NET_CFLAGS := -Inet/include -Isrc
+HUB_OBJ    := net/src/hub.o net/src/iq_frame.o src/ftdev.o src/civ.o
 
 #
 # SoapySDR module (built by `make soapy`, not part of the default `all`,
@@ -52,9 +64,11 @@ DIST_FILES = \
 	main.c \
 	src/ftdev.c src/ftdev.h src/civ.c src/civ.h src/ring.h \
 	tools/ftprobe.c tools/iqcheck.c \
-	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h
+	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h \
+	net/include/iq_wire.h net/include/iq_frame.h net/src/iq_frame.c \
+	net/src/hub.c
 
-all: $(PKG) tools/ftprobe tools/iqcheck $(SOAPY_ALL)
+all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck $(SOAPY_ALL)
 
 $(PKG): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
@@ -64,6 +78,23 @@ src/%.o: src/%.c src/ftdev.h src/civ.h src/ring.h
 
 main.o: main.c src/ftdev.h src/civ.h src/ring.h
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+#
+# Network hub objects + link. The framing unit depends only on the net headers;
+# the daemon also pulls the producer headers from src/. The hub links the same
+# static producer objects as the driver, plus libusb/pthread (the producer needs
+# them) — but no SoapySDR.
+#
+
+net/src/iq_frame.o: net/src/iq_frame.c net/include/iq_frame.h net/include/iq_wire.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
+
+net/src/hub.o: net/src/hub.c net/include/iq_frame.h net/include/iq_wire.h \
+               src/ftdev.h src/civ.h src/ring.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
+
+$(HUB): $(HUB_OBJ)
+	$(CC) $(CFLAGS) -o $@ $(HUB_OBJ) $(LDLIBS)
 
 tools/ftprobe: tools/ftprobe.c
 	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
@@ -105,7 +136,8 @@ install-soapy: $(SOAPY_MOD)
 # Source distribution tarball. Includes LICENSE if it has been fetched.
 dist: $(DIST_FILES)
 	@rm -rf $(DISTNAME)
-	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy
+	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy \
+	          $(DISTNAME)/net/include $(DISTNAME)/net/src
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \
 		cp $$f $(DISTNAME)/$$f; \
@@ -116,7 +148,7 @@ dist: $(DIST_FILES)
 	@echo "created $(DISTNAME).tar.gz"
 
 clean:
-	rm -f $(PKG) $(OBJ) tools/ftprobe tools/iqcheck
+	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) tools/ftprobe tools/iqcheck
 	rm -f $(SOAPY_MOD) soapy/*.pic.o
 	rm -f core core.*
 	rm -f *.tar.gz
