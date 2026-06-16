@@ -25,6 +25,7 @@
 
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -45,6 +46,16 @@ extern "C" {
 #define NET_RING_CAP    (1u << 24)   // 16 MiB SPSC ring (~2.2 s of I/Q)
 #define NET_DEFAULT_HZ  14260000.0   // shown until the first frame arrives
 
+//
+// Discoverability defaults. A SoapySDR module must enumerate on a bare find()
+// (no args) or GUI apps like GQRX never list it. So find() always advertises an
+// entry, defaulting to a local hub. Override per-device via the hub=/token=
+// args, or globally via these environment variables.
+//
+#define NET_DEFAULT_HUB    "127.0.0.1:9999"
+#define NET_ENV_HUB        "IC7760_HUB"
+#define NET_ENV_TOKEN      "IC7760_TOKEN"
+
 /***********************************************************************
  * Device class
  **********************************************************************/
@@ -54,18 +65,15 @@ class SoapyIC7760Net : public SoapySDR::Device
 public:
 	explicit SoapyIC7760Net(const SoapySDR::Kwargs &args)
 	{
-		// hub=HOST:PORT is required; token defaults to empty (hashed).
-		std::string hub = arg(args, "hub", "");
-		if (hub.empty())
-			throw std::runtime_error(
-				"ic7760net requires hub=HOST:PORT (the listen-mode hub)");
+		// Resolve hub: explicit hub= arg, else IC7760_HUB env, else default.
+		// Likewise token: token= arg, else IC7760_TOKEN env, else empty.
+		std::string hub = arg(args, "hub", env(NET_ENV_HUB, NET_DEFAULT_HUB));
+		std::string token = arg(args, "token", env(NET_ENV_TOKEN, ""));
 
 		std::string host;
 		int port = 0;
 		if (!split_hostport(hub, host, port))
 			throw std::runtime_error("bad hub address: " + hub);
-
-		std::string token = arg(args, "token", "");
 
 		client_ = rxclient_new(host.c_str(), port, token.c_str(), NET_RING_CAP);
 		if (!client_)
@@ -346,6 +354,12 @@ private:
 		return it != a.end() ? it->second : def;
 	}
 
+	static std::string env(const char *name, const std::string &def)
+	{
+		const char *v = getenv(name);
+		return v ? std::string(v) : def;
+	}
+
 	static bool split_hostport(const std::string &hp, std::string &host, int &port)
 	{
 		auto colon = hp.rfind(':');
@@ -374,17 +388,28 @@ static SoapySDR::KwargsList findIC7760Net(const SoapySDR::Kwargs &args)
 {
 	SoapySDR::KwargsList results;
 
-	auto it = args.find("hub");
-	if (it == args.end())
-		return results; // nothing to enumerate without a hub address
+	// Resolve the hub the same way the constructor does: explicit arg, then
+	// env, then built-in default. Always advertise one entry so GUI apps that
+	// enumerate with no args (GQRX, SDR++) list the device. No network probe is
+	// performed here — the entry is advertised whether or not the hub is up;
+	// connection happens at activateStream.
+	auto find_arg = [&](const char *k, const char *envk, const char *def) {
+		auto it = args.find(k);
+		if (it != args.end())
+			return it->second;
+		const char *e = getenv(envk);
+		return std::string(e ? e : def);
+	};
+
+	std::string hub = find_arg("hub", NET_ENV_HUB, NET_DEFAULT_HUB);
+	std::string token = find_arg("token", NET_ENV_TOKEN, "");
 
 	SoapySDR::Kwargs dev;
 	dev["driver"] = NET_DRIVER_KEY;
-	dev["label"] = "IC-7760 hub @ " + it->second;
-	dev["hub"] = it->second;
-	auto tk = args.find("token");
-	if (tk != args.end())
-		dev["token"] = tk->second;
+	dev["label"] = "IC-7760 hub @ " + hub;
+	dev["hub"] = hub;
+	if (!token.empty())
+		dev["token"] = token;
 	results.push_back(dev);
 
 	return results;
