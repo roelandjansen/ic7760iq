@@ -23,7 +23,7 @@ OBJ = src/ftdev.o src/civ.o main.o
 
 HUB        := hub
 NET_CFLAGS := -Inet/include -Isrc
-HUB_OBJ    := net/src/hub.o net/src/iq_frame.o src/ftdev.o src/civ.o
+HUB_OBJ    := net/src/hub.o net/src/iq_frame.o net/src/subs.o src/ftdev.o src/civ.o
 
 #
 # SoapySDR module (built by `make soapy`, not part of the default `all`,
@@ -65,8 +65,8 @@ DIST_FILES = \
 	src/ftdev.c src/ftdev.h src/civ.c src/civ.h src/ring.h \
 	tools/ftprobe.c tools/iqcheck.c tools/iqnet.c \
 	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h \
-	net/include/iq_wire.h net/include/iq_frame.h net/src/iq_frame.c \
-	net/src/hub.c
+	net/include/iq_wire.h net/include/iq_frame.h net/include/subs.h \
+	net/src/iq_frame.c net/src/subs.c net/src/hub.c
 
 all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
@@ -89,8 +89,11 @@ main.o: main.c src/ftdev.h src/civ.h src/ring.h
 net/src/iq_frame.o: net/src/iq_frame.c net/include/iq_frame.h net/include/iq_wire.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
+net/src/subs.o: net/src/subs.c net/include/subs.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
+
 net/src/hub.o: net/src/hub.c net/include/iq_frame.h net/include/iq_wire.h \
-               src/ftdev.h src/civ.h src/ring.h
+               net/include/subs.h src/ftdev.h src/civ.h src/ring.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
 $(HUB): $(HUB_OBJ)

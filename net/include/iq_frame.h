@@ -86,4 +86,58 @@ uint32_t iq_seq_gap(uint32_t prev, uint32_t curr, int have_prev);
 //
 int ctl_is_control(const uint8_t *buf, size_t len);
 
+//
+// Control frame build / parse
+//
+
+//
+// Validation result for a received control datagram.
+//
+
+typedef enum {
+	CTL_RX_OK = 0,       // valid control frame, *out_hdr populated
+	CTL_RX_SHORT,        // smaller than the control header
+	CTL_RX_BAD_MAGIC,    // not a control frame
+	CTL_RX_BAD_VERSION,  // control protocol version not understood
+	CTL_RX_BAD_TYPE      // type field out of range
+} ctl_rx_result;
+
+//
+// Parse and validate a received control datagram. On CTL_RX_OK *out_hdr is the
+// copied-out header (alignment-safe) and, if the type is SUBACK and the
+// datagram is long enough, *out_ack points at the trailing payload (else NULL).
+// out_ack may be NULL if the caller does not care.
+//
+ctl_rx_result ctl_frame_parse(const uint8_t *buf, size_t len,
+                              ctl_hdr *out_hdr,
+                              const ctl_suback_payload **out_ack);
+
+//
+// Serialize a control header (no payload) into buf. Returns bytes written
+// (sizeof ctl_hdr) or 0 if buf is too small. reason is meaningful for SUBNAK
+// only; token for SUBSCRIBE/KEEPALIVE only (0 elsewhere).
+//
+size_t ctl_frame_pack(uint8_t *buf, size_t buf_len, uint8_t type,
+                      uint16_t reason, uint64_t token);
+
+//
+// Serialize a SUBACK (header + band/rate/center payload) into buf. Returns
+// bytes written or 0 if buf is too small.
+//
+size_t ctl_suback_pack(uint8_t *buf, size_t buf_len, uint8_t band,
+                       uint32_t sample_rate, uint32_t center_freq);
+
+//
+// Token derivation
+//
+
+//
+// Derive an 8-byte token from a user string. If `s` is exactly 16 hexadecimal
+// characters it is parsed as 8 raw bytes (big-endian over the hex), giving
+// exact byte control; otherwise the string is folded with FNV-1a. This is a
+// gate to keep the open internet out, not a cryptographic boundary — a holder
+// can still reshare the token, which is acceptable for personal use.
+//
+uint64_t token_from_string(const char *s);
+
 #endif // IQ_FRAME_H

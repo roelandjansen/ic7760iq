@@ -34,10 +34,14 @@
 #include <time.h>
 
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 #include "iq_frame.h"
+
+// SUBSCRIBE/KEEPALIVE cadence for active subscribe mode.
+#define IQNET_KEEPALIVE_S 5
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
@@ -52,11 +56,45 @@ static double now_s(void)
 static void usage(const char *p)
 {
 	fprintf(stderr,
-		"usage: %s [-p PORT] [-d FILE] [-n COUNT] [-q]\n"
-		"  -p PORT   UDP port to listen on (default 9999)\n"
-		"  -d FILE   write raw int16 IIQQ payload ('-' = stdout)\n"
-		"  -n COUNT  stop after COUNT datagrams (0 = until SIGINT)\n"
-		"  -q        quiet: no periodic stderr stats\n", p);
+		"usage: %s [-p PORT | -S HUB:PORT -t TOKEN] [-d FILE] [-n COUNT] [-q]\n"
+		"  passive (default):\n"
+		"    -p PORT   bind and receive I/Q sent here (pairs with hub -1)\n"
+		"  subscribe:\n"
+		"    -S H:P    subscribe to a listen-mode hub (pairs with hub -l)\n"
+		"    -t TOKEN  subscribe gate; 16 hex = raw 8 bytes, else hashed\n"
+		"  common:\n"
+		"    -d FILE   write raw int16 IIQQ payload ('-' = stdout)\n"
+		"    -n COUNT  stop after COUNT datagrams (0 = until SIGINT)\n"
+		"    -q        quiet: no periodic stderr stats\n", p);
+}
+
+//
+// Parse HOST:PORT into a sockaddr_in. Returns 0 on success.
+//
+
+static int parse_hostport(const char *hp, struct sockaddr_in *out)
+{
+	char buf[64];
+	char *colon;
+	long port;
+
+	if (strlen(hp) >= sizeof(buf))
+		return -1;
+	strcpy(buf, hp);
+	colon = strrchr(buf, ':');
+	if (!colon)
+		return -1;
+	*colon = '\0';
+	port = strtol(colon + 1, NULL, 10);
+	if (port <= 0 || port > 65535)
+		return -1;
+
+	memset(out, 0, sizeof(*out));
+	out->sin_family = AF_INET;
+	out->sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, buf, &out->sin_addr) != 1)
+		return -1;
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -64,11 +102,15 @@ int main(int argc, char **argv)
 	int port = 9999, quiet = 0, opt;
 	uint64_t stop_after = 0;
 	const char *dump_path = NULL;
+	const char *sub_hub = NULL;   // -S HUB:PORT (subscribe mode)
+	const char *token_str = NULL; // -t TOKEN
 	FILE *sink = NULL;
 
-	while ((opt = getopt(argc, argv, "p:d:n:qh")) != -1) {
+	while ((opt = getopt(argc, argv, "p:S:t:d:n:qh")) != -1) {
 		switch (opt) {
 		case 'p': port = atoi(optarg); break;
+		case 'S': sub_hub = optarg; break;
+		case 't': token_str = optarg; break;
 		case 'd': dump_path = optarg; break;
 		case 'n': stop_after = strtoull(optarg, NULL, 10); break;
 		case 'q': quiet = 1; break;
@@ -76,7 +118,11 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (port <= 0 || port > 65535) {
+	if (sub_hub && !token_str) {
+		fprintf(stderr, "subscribe mode (-S) requires -t TOKEN\n");
+		return 2;
+	}
+	if (!sub_hub && (port <= 0 || port > 65535)) {
 		fprintf(stderr, "bad port %d\n", port);
 		return 2;
 	}
@@ -92,20 +138,49 @@ int main(int argc, char **argv)
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) { perror("socket"); return 1; }
 
-	struct sockaddr_in la;
-	memset(&la, 0, sizeof(la));
-	la.sin_family = AF_INET;
-	la.sin_addr.s_addr = htonl(INADDR_ANY);
-	la.sin_port = htons((uint16_t)port);
-	if (bind(fd, (struct sockaddr *)&la, sizeof(la)) < 0) {
-		perror("bind");
-		close(fd);
-		return 1;
-	}
+	struct sockaddr_in hub_addr;
+	uint64_t token = 0;
+	double last_keepalive = 0;
 
-	fprintf(stderr, "listening on udp/%d%s%s\n", port,
-		sink ? ", dumping to " : "",
-		sink ? (sink == stdout ? "stdout" : dump_path) : "");
+	if (sub_hub) {
+		// Subscribe mode: resolve the hub, send SUBSCRIBE, then keepalive.
+		// The SUBSCRIBE punches the NAT mapping the hub streams back through,
+		// so the same socket receives both control replies and I/Q.
+		if (parse_hostport(sub_hub, &hub_addr) != 0) {
+			fprintf(stderr, "bad hub address: %s\n", sub_hub);
+			close(fd);
+			return 1;
+		}
+		token = token_from_string(token_str);
+
+		// Recv timeout so the keepalive timer keeps ticking on a quiet stream.
+		struct timeval tv = { 1, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+		uint8_t sub[sizeof(ctl_hdr)];
+		size_t sn = ctl_frame_pack(sub, sizeof(sub), CTL_TYPE_SUBSCRIBE, 0, token);
+		sendto(fd, sub, sn, 0, (struct sockaddr *)&hub_addr, sizeof(hub_addr));
+		last_keepalive = now_s();
+
+		fprintf(stderr, "subscribed to %s%s%s\n", sub_hub,
+			sink ? ", dumping to " : "",
+			sink ? (sink == stdout ? "stdout" : dump_path) : "");
+	} else {
+		// Passive mode: bind and receive whatever is sent here (hub -1).
+		struct sockaddr_in la;
+		memset(&la, 0, sizeof(la));
+		la.sin_family = AF_INET;
+		la.sin_addr.s_addr = htonl(INADDR_ANY);
+		la.sin_port = htons((uint16_t)port);
+		if (bind(fd, (struct sockaddr *)&la, sizeof(la)) < 0) {
+			perror("bind");
+			close(fd);
+			return 1;
+		}
+		fprintf(stderr, "listening on udp/%d%s%s\n", port,
+			sink ? ", dumping to " : "",
+			sink ? (sink == stdout ? "stdout" : dump_path) : "");
+	}
 
 	//
 	// Per-stream accounting.
@@ -125,15 +200,60 @@ int main(int argc, char **argv)
 	uint64_t fmark = 0;
 
 	while (!g_stop) {
+		// Subscribe mode: keep liveness up with periodic KEEPALIVE.
+		if (sub_hub) {
+			double t = now_s();
+			if (t - last_keepalive >= IQNET_KEEPALIVE_S) {
+				uint8_t ka[sizeof(ctl_hdr)];
+				size_t kn = ctl_frame_pack(ka, sizeof(ka),
+				                           CTL_TYPE_KEEPALIVE, 0, token);
+				sendto(fd, ka, kn, 0,
+				       (struct sockaddr *)&hub_addr, sizeof(hub_addr));
+				last_keepalive = t;
+			}
+		}
+
 		ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
 		if (n < 0) {
 			if (g_stop) break;
-			continue;
+			continue; // timeout (subscribe mode) or interrupted: loop on
 		}
 
 		// Route control vs I/Q by magic, mirroring the hub's shared-port demux.
 		if (ctl_is_control(pkt, (size_t)n)) {
 			ctl_seen++;
+			if (sub_hub) {
+				ctl_hdr ch; const ctl_suback_payload *ack;
+				if (ctl_frame_parse(pkt, (size_t)n, &ch, &ack) == CTL_RX_OK) {
+					if (ch.type == CTL_TYPE_SUBACK && !quiet) {
+						fprintf(stderr, "SUBACK%s\n",
+							ack ? "" : " (no payload)");
+					} else if (ch.type == CTL_TYPE_SUBNAK) {
+						const char *why =
+						  ch.reason == CTL_REASON_BAD_TOKEN ? "bad-token" :
+						  ch.reason == CTL_REASON_FULL ? "full" :
+						  ch.reason == CTL_REASON_DUP_IP ? "dup-ip" :
+						  ch.reason == CTL_REASON_BAD_VERSION ? "bad-version" :
+						  ch.reason == CTL_REASON_UNKNOWN_RESUBSCRIBE ?
+						      "unknown-resubscribe" : "?";
+						fprintf(stderr, "SUBNAK: %s\n", why);
+						// hub restarted -> re-subscribe immediately
+						if (ch.reason == CTL_REASON_UNKNOWN_RESUBSCRIBE) {
+							uint8_t s[sizeof(ctl_hdr)];
+							size_t sn = ctl_frame_pack(s, sizeof(s),
+							    CTL_TYPE_SUBSCRIBE, 0, token);
+							sendto(fd, s, sn, 0,
+							    (struct sockaddr *)&hub_addr, sizeof(hub_addr));
+						}
+						// non-retryable rejects: stop trying
+						if (ch.reason == CTL_REASON_BAD_TOKEN ||
+						    ch.reason == CTL_REASON_BAD_VERSION) {
+							fprintf(stderr, "non-retryable; exiting\n");
+							break;
+						}
+					}
+				}
+			}
 			continue;
 		}
 
@@ -190,6 +310,16 @@ int main(int argc, char **argv)
 
 	if (!quiet)
 		fprintf(stderr, "\n");
+
+	// Subscribe mode: graceful leave so the hub frees the slot immediately
+	// rather than waiting for the keepalive timeout.
+	if (sub_hub) {
+		uint8_t un[sizeof(ctl_hdr)];
+		size_t un_n = ctl_frame_pack(un, sizeof(un),
+		                             CTL_TYPE_UNSUBSCRIBE, 0, token);
+		sendto(fd, un, un_n, 0,
+		       (struct sockaddr *)&hub_addr, sizeof(hub_addr));
+	}
 
 	if (sink && sink != stdout)
 		fclose(sink);

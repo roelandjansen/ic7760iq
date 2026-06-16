@@ -121,3 +121,125 @@ int ctl_is_control(const uint8_t *buf, size_t len)
 
 	return magic == CTL_MAGIC;
 }
+
+//
+// Control frame build / parse
+//
+
+ctl_rx_result ctl_frame_parse(const uint8_t *buf, size_t len,
+                              ctl_hdr *out_hdr,
+                              const ctl_suback_payload **out_ack)
+{
+	ctl_hdr hdr;
+	uint32_t magic;
+
+	if (len < sizeof(ctl_hdr))
+		return CTL_RX_SHORT;
+
+	memcpy(&magic, buf, sizeof(magic));
+	if (magic != CTL_MAGIC)
+		return CTL_RX_BAD_MAGIC;
+
+	memcpy(&hdr, buf, sizeof(ctl_hdr));
+
+	if (hdr.version != CTL_VERSION)
+		return CTL_RX_BAD_VERSION;
+	if (hdr.type < CTL_TYPE_SUBSCRIBE || hdr.type > CTL_TYPE_UNSUBSCRIBE)
+		return CTL_RX_BAD_TYPE;
+
+	*out_hdr = hdr;
+
+	if (out_ack) {
+		*out_ack = NULL;
+		if (hdr.type == CTL_TYPE_SUBACK &&
+		    len >= sizeof(ctl_hdr) + sizeof(ctl_suback_payload))
+			*out_ack = (const ctl_suback_payload *)(buf + sizeof(ctl_hdr));
+	}
+
+	return CTL_RX_OK;
+}
+
+size_t ctl_frame_pack(uint8_t *buf, size_t buf_len, uint8_t type,
+                      uint16_t reason, uint64_t token)
+{
+	ctl_hdr hdr;
+
+	if (buf_len < sizeof(ctl_hdr))
+		return 0;
+
+	hdr.magic   = CTL_MAGIC;
+	hdr.version = CTL_VERSION;
+	hdr.type    = type;
+	hdr.reason  = reason;
+	hdr.token   = token;
+
+	memcpy(buf, &hdr, sizeof(hdr));
+	return sizeof(hdr);
+}
+
+size_t ctl_suback_pack(uint8_t *buf, size_t buf_len, uint8_t band,
+                       uint32_t sample_rate, uint32_t center_freq)
+{
+	ctl_suback_payload pl;
+	size_t total = sizeof(ctl_hdr) + sizeof(pl);
+
+	if (buf_len < total)
+		return 0;
+
+	ctl_frame_pack(buf, buf_len, CTL_TYPE_SUBACK, CTL_REASON_NONE, 0);
+
+	pl.band = band;
+	pl.reserved[0] = pl.reserved[1] = pl.reserved[2] = 0;
+	pl.sample_rate = sample_rate;
+	pl.center_freq = center_freq;
+
+	memcpy(buf + sizeof(ctl_hdr), &pl, sizeof(pl));
+	return total;
+}
+
+//
+// Token derivation
+//
+
+//
+// One hex nibble, or -1 if not a hex digit.
+//
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+uint64_t token_from_string(const char *s)
+{
+	size_t n = strlen(s);
+
+	//
+	// Exact 16 hex chars => 8 raw bytes, MSB first. Any non-hex char falls
+	// through to the FNV-1a path.
+	//
+	if (n == 16) {
+		uint64_t v = 0;
+		int ok = 1;
+		for (size_t i = 0; i < 16; i++) {
+			int h = hex_nibble(s[i]);
+			if (h < 0) { ok = 0; break; }
+			v = (v << 4) | (uint64_t)h;
+		}
+		if (ok)
+			return v;
+	}
+
+	//
+	// FNV-1a 64-bit fold. Stable, dependency-free; a gate, not a cipher.
+	//
+	uint64_t h = 1469598103934665603ULL; // FNV offset basis
+	for (size_t i = 0; i < n; i++) {
+		h ^= (uint8_t)s[i];
+		h *= 1099511628211ULL;           // FNV prime
+	}
+	return h;
+}
