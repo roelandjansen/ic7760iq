@@ -43,8 +43,19 @@ SOAPY_LIBS  := $(shell pkg-config --libs SoapySDR 2>/dev/null) \
 # `all` builds just the driver + tools (and `make soapy` reports it's missing).
 SOAPY_PRESENT := $(shell pkg-config --exists SoapySDR 2>/dev/null && echo yes)
 ifeq ($(SOAPY_PRESENT),yes)
-SOAPY_ALL := $(SOAPY_MOD)
+SOAPY_ALL := $(SOAPY_MOD) $(SOAPYNET_MOD)
 endif
+
+#
+# soapy-net: the network counterpart module. Subscribes to a listen-mode hub
+# (hub -l) and presents the I/Q to Soapy apps. Links the C hub client
+# (rxclient) + shared framing + pthread + SoapySDR. NO libusb, NO rig drivers:
+# a viewer box builds only this. Almost the inverse dependency set of the
+# direct module.
+#
+SOAPYNET_MOD     := soapy-net/libSoapyIC7760Net.so
+SOAPYNET_CXXFLAGS := $(shell pkg-config --cflags SoapySDR 2>/dev/null) -Inet/include
+SOAPYNET_LIBS    := $(shell pkg-config --libs SoapySDR 2>/dev/null) -lpthread
 
 # Install dir. SoapySDRUtil reports the module search paths (the dir need not
 # exist yet); take the first system path, skipping /usr/local. The trailing dir
@@ -66,7 +77,9 @@ DIST_FILES = \
 	tools/ftprobe.c tools/iqcheck.c tools/iqnet.c \
 	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h \
 	net/include/iq_wire.h net/include/iq_frame.h net/include/subs.h \
-	net/src/iq_frame.c net/src/subs.c net/src/hub.c
+	net/include/rxclient.h \
+	net/src/iq_frame.c net/src/subs.c net/src/hub.c net/src/rxclient.c \
+	soapy-net/SoapyIC7760Net.cpp
 
 all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
@@ -143,10 +156,41 @@ install-soapy: $(SOAPY_MOD)
 	install -m 0755 $(SOAPY_MOD) "$(SOAPY_MODDIR)/"
 	@echo "installed $(SOAPY_MOD) -> $(SOAPY_MODDIR)"
 
+#
+# soapy-net module: PIC copies of rxclient + iq_frame (so the static hub/tools
+# objects are unaffected), linked with the C++ shim. No libusb.
+#
+
+soapy-net/rxclient.pic.o: net/src/rxclient.c net/include/rxclient.h \
+                          net/include/iq_frame.h net/include/iq_wire.h src/ring.h
+	$(CC) $(CFLAGS) -fPIC -Inet/include -Isrc -c -o $@ $<
+
+soapy-net/iq_frame.pic.o: net/src/iq_frame.c net/include/iq_frame.h net/include/iq_wire.h
+	$(CC) $(CFLAGS) -fPIC -Inet/include -c -o $@ $<
+
+soapy-net/module.pic.o: soapy-net/SoapyIC7760Net.cpp net/include/rxclient.h \
+                        net/include/iq_wire.h
+	$(CXX) -O2 -Wall -fPIC $(SOAPYNET_CXXFLAGS) -c -o $@ $<
+
+$(SOAPYNET_MOD): soapy-net/module.pic.o soapy-net/rxclient.pic.o soapy-net/iq_frame.pic.o
+	$(CXX) -shared -o $@ $^ $(SOAPYNET_LIBS)
+
+soapy-net:
+	@pkg-config --exists SoapySDR 2>/dev/null || { \
+		echo "SoapySDR development files not found (install soapy-sdr-devel)"; exit 1; }
+	@$(MAKE) $(SOAPYNET_MOD)
+
+install-soapy-net: $(SOAPYNET_MOD)
+	@test -n "$(SOAPY_MODDIR)" || { echo "SoapySDR not found via pkg-config"; exit 1; }
+	install -d "$(SOAPY_MODDIR)"
+	install -m 0755 $(SOAPYNET_MOD) "$(SOAPY_MODDIR)/"
+	@echo "installed $(SOAPYNET_MOD) -> $(SOAPY_MODDIR)"
+
 # Source distribution tarball. Includes LICENSE if it has been fetched.
 dist: $(DIST_FILES)
 	@rm -rf $(DISTNAME)
 	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy \
+	          $(DISTNAME)/soapy-net \
 	          $(DISTNAME)/net/include $(DISTNAME)/net/src
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \
@@ -160,8 +204,9 @@ dist: $(DIST_FILES)
 clean:
 	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) tools/ftprobe tools/iqcheck tools/iqnet
 	rm -f $(SOAPY_MOD) soapy/*.pic.o
+	rm -f $(SOAPYNET_MOD) soapy-net/*.pic.o
 	rm -f core core.*
 	rm -f *.tar.gz
 	rm -rf $(DISTNAME)
 
-.PHONY: all soapy install-soapy dist clean
+.PHONY: all soapy install-soapy soapy-net install-soapy-net dist clean

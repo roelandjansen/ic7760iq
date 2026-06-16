@@ -38,8 +38,12 @@
 // I/Q stream constants
 //
 
+#ifndef IQ_RATE_SPS
 #define IQ_RATE_SPS		1920000		// complex samples/sec (fixed)
+#endif
+#ifndef IQ_BYTES_PER_SAMPLE
 #define IQ_BYTES_PER_SAMPLE	4		// int16 I + int16 Q
+#endif
 
 //
 // ft60x request descriptor (20 bytes, packed LE). cmd=1 = read.

@@ -68,6 +68,15 @@
 #define IQ_MTU_USABLE        1472 // 1500 - IP(20) - UDP(8)
 
 //
+// Fixed complex sample rate. Also defined in the producer's ftdev.h; guarded so
+// a consumer (soapy-net) that never includes ftdev.h still has the constant,
+// and the hub including both headers sees no redefinition.
+//
+#ifndef IQ_RATE_SPS
+#define IQ_RATE_SPS          1920000 // complex samples/sec (fixed)
+#endif
+
+//
 // I/Q frame header — 24 bytes, little-endian, 8-byte aligned.
 // Followed by n_samples * 4 bytes of interleaved I16Q16 payload.
 //
