@@ -79,7 +79,8 @@ DIST_FILES = \
 	net/include/iq_wire.h net/include/iq_frame.h net/include/subs.h \
 	net/include/rxclient.h \
 	net/src/iq_frame.c net/src/subs.c net/src/hub.c net/src/rxclient.c \
-	soapy-net/SoapyIC7760Net.cpp
+	soapy-net/SoapyIC7760Net.cpp \
+	net/hub-operator-guide.md
 
 all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
