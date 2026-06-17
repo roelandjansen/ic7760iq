@@ -195,6 +195,64 @@ that needs to be reachable.
 Bandwidth: ~59 Mbit/s per full-rate subscriber. Gbit egress comfortably serves
 the subscriber cap.
 
+### 4c. SoapyRemote bridge (clients that can't speak the hub UDP)
+
+Sections 4a/4b assume the consumer runs the `ic7760net` module itself and
+points it at the hub. A client that only speaks **SoapyRemote** (e.g. an
+SDRangel build with just the remote input) instead reaches the hub through a
+stock `SoapySDRServer` running on the rig host. The chain is:
+
+```
+hub --UDP--> ic7760net module --> SoapySDRServer --SoapyRemote--> remote client
+```
+
+The server box loads `ic7760net` as a normal Soapy device and re-exports it.
+
+**Packages (Tumbleweed):**
+
+- `soapy-remote-server` — the `SoapySDRServer` daemon (rig host).
+- `soapysdr0.8-3-module-remote` — the `driver=remote` *client* module. Needed
+  on every box that *connects* (and inside the client app on other platforms).
+  The package name tracks the Soapy ABI (`modules0.8-3`); match it to
+  `SoapySDRUtil --info`.
+
+**Run the server** — bind the explicit IPv4 address, not bare `--bind`. Bare
+`--bind` has historically listened on IPv6 only, which an IPv4-only network
+cannot reach, and an explicit bind also stops `127.0.0.1` from working, so use
+the LAN address consistently on both ends:
+
+```
+SoapySDRServer --bind=192.168.1.172:55132
+```
+
+**Connect**, steering the server to the net module — a bare `driver=remote`
+makes the server enumerate and grab the **USB** module (`ftdev_open libusb -6`,
+same trap as 3d). Forward the net args with the `remote:` prefix:
+
+```
+SoapySDRUtil --probe="driver=remote,remote=tcp://192.168.1.172:55132,\
+remote:driver=ic7760net,hub=127.0.0.1:9999,token=mysecret"
+```
+
+**GUI clients** (GQRX, SDRangel) generally will not pass the nested
+`remote:driver=` through their device-string box; they enumerate and pick a
+device. As in 3b, export the hub env on the **server** so `ic7760net`
+advertises and is the device the server offers:
+
+```
+export IC7760_HUB=127.0.0.1:9999 IC7760_TOKEN=mysecret   # before SoapySDRServer
+```
+
+**Stream transport.** The SoapyRemote RPC is TCP/55132, but the samples default
+to a separate **UDP** flow (`remote:prot=udp`) on a negotiated port — a second
+flow any VPN/ACL must also pass. To force everything down the one TCP
+connection (SSH/VPN-friendly) use `remote:prot=tcp`; note TCP may not keep up
+with the full 1.92 MSps stream over a constrained link. `remote:window` (kernel
+socket buffer, ~44 MB default) is the knob if UDP shows overflow drops.
+
+This bridge is only for clients that cannot run `ic7760net` directly. A Linux
+viewer should use the native path (4a) — fewer moving parts, no server.
+
 ---
 
 ## 5. Subscriber model and caps
@@ -238,5 +296,10 @@ Reject reasons a denied client may see: `bad-token`, `full`, `dup-ip`,
 | List Soapy devices | `SoapySDRUtil --find` |
 | Probe module | `SoapySDRUtil --probe="driver=ic7760net,hub=HOST:9999,token=mysecret"` |
 | GQRX env | `export IC7760_HUB=HOST:9999 IC7760_TOKEN=mysecret` |
+| SoapyRemote server | `SoapySDRServer --bind=192.168.1.172:55132` |
+| SoapyRemote probe | `SoapySDRUtil --probe="driver=remote,remote=tcp://HOST:55132,remote:driver=ic7760net,hub=127.0.0.1:9999,token=mysecret"` |
+
+Client packages for the bridge: `soapy-remote-server` (daemon) and
+`soapysdr0.8-3-module-remote` (the `driver=remote` client module).
 
 Firewall, one line: **open inbound UDP on the `-l` port to the hub host.**
