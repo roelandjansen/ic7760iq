@@ -9,6 +9,21 @@ LDLIBS  := $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0) -
 
 PKG     := ic7760iq
 VERSION := 0.3.0
+
+#
+# Install layout. Binaries go to $(DESTDIR)$(PREFIX)/bin (default
+# /usr/local/bin); the SoapySDR modules go to the ABI module dir instead
+# (see install-soapy / install-soapy-net) — a .so under bin/ is never found
+# by the Soapy loader. `make install` runs no privilege escalation: invoke it
+# with whatever rights the target prefix needs.
+#
+PREFIX  ?= /usr/local
+BINDIR  := $(PREFIX)/bin
+INSTALL ?= install
+
+# Every executable produced by the default build. Deferred (=) so $(HUB),
+# defined further down, resolves at use time rather than empty here.
+BIN_PROGS = $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet
 # Unversioned tarball name (snapshot for review); VERSION is stamped inside.
 DISTNAME := $(PKG)
 
@@ -193,7 +208,33 @@ install-soapy-net:
 	install -m 0755 $(SOAPYNET_MOD) "$(SOAPY_MODDIR)/"
 	@echo "installed $(SOAPYNET_MOD) -> $(SOAPY_MODDIR)"
 
-# Source distribution tarball. Includes LICENSE if it has been fetched.
+#
+# Install all executables to $(DESTDIR)$(BINDIR) (default /usr/local/bin).
+# The SoapySDR modules are NOT binaries and must land in the ABI module dir,
+# so they are delegated to install-soapy / install-soapy-net — but only when
+# they have actually been built, so a viewer/driver-only box installs cleanly
+# without them. Runs no sudo: invoke with rights the prefix needs.
+#
+install: $(BIN_PROGS)
+	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
+	$(INSTALL) -m 0755 $(BIN_PROGS) "$(DESTDIR)$(BINDIR)/"
+	@echo "installed: $(BIN_PROGS) -> $(DESTDIR)$(BINDIR)"
+	@test -f "$(SOAPY_MOD)"    && $(MAKE) install-soapy     || true
+	@test -f "$(SOAPYNET_MOD)" && $(MAKE) install-soapy-net || true
+
+#
+# Reverse `install`. Removes the binaries from $(BINDIR) and the modules from
+# the Soapy ABI dir if present. Leaves the (possibly shared) directories.
+#
+uninstall:
+	rm -f $(addprefix $(DESTDIR)$(BINDIR)/,$(notdir $(BIN_PROGS)))
+	@echo "uninstalled binaries from $(DESTDIR)$(BINDIR)"
+	@test -n "$(SOAPY_MODDIR)" && { rm -f \
+		"$(SOAPY_MODDIR)/$(notdir $(SOAPY_MOD))" \
+		"$(SOAPY_MODDIR)/$(notdir $(SOAPYNET_MOD))"; \
+		echo "removed any modules from $(SOAPY_MODDIR)"; } || true
+
+
 dist: $(DIST_FILES)
 	@rm -rf $(DISTNAME)
 	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy \
@@ -216,4 +257,4 @@ clean:
 	rm -f *.tar.gz
 	rm -rf $(DISTNAME)
 
-.PHONY: all soapy install-soapy soapy-net install-soapy-net dist clean
+.PHONY: all soapy install-soapy soapy-net install-soapy-net install uninstall dist clean
