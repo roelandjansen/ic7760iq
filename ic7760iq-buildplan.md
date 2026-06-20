@@ -233,7 +233,7 @@ panel and can cover spans the 1.66 MHz I/Q window cannot.
 
 ---
 
-## 7. Repo layout (proposed for M3)
+## 7. Repo layout (as built)
 
 ```
 ic7760iq/
@@ -243,12 +243,29 @@ ic7760iq/
   src/
     ftdev.c ftdev.h         open/claim, 0xCF config, ft60x_ctrlreq, async ring
     civ.c   civ.h           CI-V frame build/send, activation
+    ring.h                  C11 _Atomic SPSC ring (shared)
     main.c                  CLI (count / dump)
   tools/
     ftprobe.c               config / mode diagnostic
-    iqread.c                data-path diagnostic
+    iqcheck.c               I/Q sanity / spectrum check
+    iqnet.c                 hub verification listener (subscribe / capture)
+  net/
+    include/
+      iq_wire.h             on-the-wire framing (constants, structs)
+      iq_frame.h            framing helpers
+      subs.h                subscriber table
+      rxclient.h            C hub-subscriber client
+      netutil.h             resolve_ipv4 (getaddrinfo, IPv4-only) — shared
+    src/
+      iq_frame.c subs.c
+      hub.c                 listen-mode hub daemon (fan-out)
+      rxclient.c            subscriber client
+      netutil.c             resolve_ipv4 implementation
   soapy/
-    SoapyIC7760IQ.cpp        M4
+    SoapyIC7760IQ.cpp       direct USB module (M4)
+    ring_shim.c ring_shim.h isolate C11 atomics from C++ TU
+  soapy-net/
+    SoapyIC7760Net.cpp      network subscriber module (consumes the hub)
 ```
 
 ---

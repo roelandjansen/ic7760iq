@@ -105,6 +105,12 @@ The module advertises a default-hub entry so GUI apps list it.
 Resolved in this order: explicit device arg, then environment variable, then
 built-in default (`127.0.0.1:9999`, empty token).
 
+The host part of `hub=` (and of `IC7760_HUB`) may be a **DNS name or a dotted-quad
+IPv4 address** — e.g. `hub=rig.shack.lan:9999` or `hub=192.168.1.17:9999`. It is
+resolved with `getaddrinfo` restricted to A records (the fleet is IPv4-only); the
+first address returned is used. A name that does not resolve fails the open
+cleanly (`rxclient_new failed`).
+
 GQRX opens the device from its enumeration entry, so the token must be in the
 environment **before** launching GQRX — otherwise it opens with an empty token
 and the hub rejects it (`bad-token`).
@@ -166,7 +172,8 @@ consumer is one entry in the subscriber list.
 
 ### 4a. From another host on the LAN
 
-Point the consumer at the hub host's IP instead of loopback:
+Point the consumer at the hub host's IP (or DNS name — see 3b) instead of
+loopback:
 
 ```
 export IC7760_HUB=192.168.10.5:9999
