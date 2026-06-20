@@ -23,6 +23,7 @@
 
 #include "ring.h"
 #include "iq_frame.h"
+#include "netutil.h"
 #include "rxclient.h"
 
 #define RXC_KEEPALIVE_S 5
@@ -159,7 +160,7 @@ struct rxclient *rxclient_new(const char *host, int port,
 	memset(&c->hub, 0, sizeof(c->hub));
 	c->hub.sin_family = AF_INET;
 	c->hub.sin_port = htons((uint16_t)port);
-	if (inet_pton(AF_INET, host, &c->hub.sin_addr) != 1) {
+	if (resolve_ipv4(host, &c->hub.sin_addr) != 0) {
 		close(c->fd);
 		ring_free(&c->ring);
 		free(c);

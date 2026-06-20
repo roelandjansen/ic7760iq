@@ -39,6 +39,7 @@
 #include <arpa/inet.h>
 
 #include "iq_frame.h"
+#include "netutil.h"
 
 // SUBSCRIBE/KEEPALIVE cadence for active subscribe mode.
 #define IQNET_KEEPALIVE_S 5
@@ -92,7 +93,7 @@ static int parse_hostport(const char *hp, struct sockaddr_in *out)
 	memset(out, 0, sizeof(*out));
 	out->sin_family = AF_INET;
 	out->sin_port = htons((uint16_t)port);
-	if (inet_pton(AF_INET, buf, &out->sin_addr) != 1)
+	if (resolve_ipv4(buf, &out->sin_addr) != 0)
 		return -1;
 	return 0;
 }

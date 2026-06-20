@@ -47,6 +47,7 @@
 
 #include "iq_frame.h"
 #include "subs.h"
+#include "netutil.h"
 
 //
 // Tunables mirrored from the proven standalone path.
@@ -140,8 +141,8 @@ static int sink_open_single(struct sink *sk, const char *hostport)
 	memset(&sk->dst, 0, sizeof(sk->dst));
 	sk->dst.sin_family = AF_INET;
 	sk->dst.sin_port = htons((uint16_t)port);
-	if (inet_pton(AF_INET, buf, &sk->dst.sin_addr) != 1) {
-		fprintf(stderr, "bad IPv4 address: %s\n", buf);
+	if (resolve_ipv4(buf, &sk->dst.sin_addr) != 0) {
+		fprintf(stderr, "cannot resolve host: %s\n", buf);
 		return -1;
 	}
 

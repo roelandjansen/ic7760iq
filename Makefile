@@ -38,7 +38,7 @@ OBJ = src/ftdev.o src/civ.o main.o
 
 HUB        := hub
 NET_CFLAGS := -Inet/include -Isrc
-HUB_OBJ    := net/src/hub.o net/src/iq_frame.o net/src/subs.o src/ftdev.o src/civ.o
+HUB_OBJ    := net/src/hub.o net/src/iq_frame.o net/src/subs.o net/src/netutil.o src/ftdev.o src/civ.o
 
 #
 # SoapySDR module (built by `make soapy`, not part of the default `all`,
@@ -92,8 +92,9 @@ DIST_FILES = \
 	tools/ftprobe.c tools/iqcheck.c tools/iqnet.c \
 	soapy/SoapyIC7760IQ.cpp soapy/ring_shim.c soapy/ring_shim.h \
 	net/include/iq_wire.h net/include/iq_frame.h net/include/subs.h \
-	net/include/rxclient.h \
+	net/include/rxclient.h net/include/netutil.h \
 	net/src/iq_frame.c net/src/subs.c net/src/hub.c net/src/rxclient.c \
+	net/src/netutil.c \
 	soapy-net/SoapyIC7760Net.cpp \
 	net/hub-operator-guide.md
 
@@ -118,6 +119,9 @@ main.o: main.c src/ftdev.h src/civ.h src/ring.h
 net/src/iq_frame.o: net/src/iq_frame.c net/include/iq_frame.h net/include/iq_wire.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
+net/src/netutil.o: net/src/netutil.c net/include/netutil.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
+
 net/src/subs.o: net/src/subs.c net/include/subs.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
@@ -138,8 +142,8 @@ tools/iqcheck: tools/iqcheck.c
 # iqnet — hub verification listener. No libusb/libm; links only the shared
 # framing helper. Needs the net headers.
 #
-tools/iqnet: tools/iqnet.c net/src/iq_frame.o net/include/iq_frame.h net/include/iq_wire.h
-	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ tools/iqnet.c net/src/iq_frame.o
+tools/iqnet: tools/iqnet.c net/src/iq_frame.o net/src/netutil.o net/include/iq_frame.h net/include/iq_wire.h net/include/netutil.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ tools/iqnet.c net/src/iq_frame.o net/src/netutil.o
 
 #
 # Soapy module. -fPIC on the reused C objects is required for the shared lib;
@@ -187,11 +191,14 @@ soapy-net/rxclient.pic.o: net/src/rxclient.c net/include/rxclient.h \
 soapy-net/iq_frame.pic.o: net/src/iq_frame.c net/include/iq_frame.h net/include/iq_wire.h
 	$(CC) $(CFLAGS) -fPIC -Inet/include -c -o $@ $<
 
+soapy-net/netutil.pic.o: net/src/netutil.c net/include/netutil.h
+	$(CC) $(CFLAGS) -fPIC -Inet/include -c -o $@ $<
+
 soapy-net/module.pic.o: soapy-net/SoapyIC7760Net.cpp net/include/rxclient.h \
                         net/include/iq_wire.h
 	$(CXX) -O2 -Wall -fPIC $(SOAPYNET_CXXFLAGS) -c -o $@ $<
 
-$(SOAPYNET_MOD): soapy-net/module.pic.o soapy-net/rxclient.pic.o soapy-net/iq_frame.pic.o
+$(SOAPYNET_MOD): soapy-net/module.pic.o soapy-net/rxclient.pic.o soapy-net/iq_frame.pic.o soapy-net/netutil.pic.o
 	$(CXX) -shared -o $@ $^ $(SOAPYNET_LIBS)
 
 soapy-net:
