@@ -23,7 +23,7 @@ INSTALL ?= install
 
 # Every executable produced by the default build. Deferred (=) so $(HUB),
 # defined further down, resolves at use time rather than empty here.
-BIN_PROGS = $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet
+BIN_PROGS = $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet
 # Unversioned tarball name (snapshot for review); VERSION is stamped inside.
 DISTNAME := $(PKG)
 
@@ -39,6 +39,23 @@ OBJ = src/ftdev.o src/civ.o main.o
 HUB        := hub
 NET_CFLAGS := -Inet/include -Isrc
 HUB_OBJ    := net/src/hub.o net/src/iq_frame.o net/src/subs.o net/src/netutil.o src/ftdev.o src/civ.o
+
+#
+# websdr-server (built by default — same "sockets + shared transport, NO
+# SoapySDR" shape as HUB, but on the *subscriber* side: reuses net/src's
+# rxclient (the same client soapy-net links) instead of the hub's fan-out.
+# No libusb: a viewer/websdr box builds this without ever touching the rig.
+#
+
+WEBSDR        := websdr-server
+WEBSDR_CFLAGS := -Inet/include -Iwebsdr/include
+WEBSDR_LIBS   := -lpthread -lm
+WEBSDR_OBJ    := websdr/src/main.o websdr/src/iqbus.o websdr/src/ws.o \
+                  websdr/src/control.o websdr/src/client.o \
+                  websdr/src/dsp_nco.o websdr/src/dsp_filter.o \
+                  websdr/src/demod.o websdr/src/agc.o websdr/src/meter.o \
+                  websdr/src/waterfall.o \
+                  net/src/rxclient.o net/src/iq_frame.o net/src/netutil.o
 
 #
 # SoapySDR module (built by `make soapy`, not part of the default `all`,
@@ -96,9 +113,21 @@ DIST_FILES = \
 	net/src/iq_frame.c net/src/subs.c net/src/hub.c net/src/rxclient.c \
 	net/src/netutil.c \
 	soapy-net/SoapyIC7760Net.cpp \
-	net/hub-operator-guide.md
+	net/hub-operator-guide.md \
+	websdr-buildplan.md \
+	websdr/include/iqbus.h websdr/include/dsp.h websdr/include/demod.h \
+	websdr/include/agc.h websdr/include/meter.h websdr/include/waterfall.h \
+	websdr/include/control.h websdr/include/downlink.h websdr/include/ws.h \
+	websdr/include/client.h \
+	websdr/src/main.c websdr/src/iqbus.c websdr/src/ws.c \
+	websdr/src/control.c websdr/src/client.c websdr/src/dsp_nco.c \
+	websdr/src/dsp_filter.c websdr/src/demod.c websdr/src/agc.c \
+	websdr/src/meter.c websdr/src/waterfall.c \
+	websdr/web/index.html websdr/web/app.js websdr/web/style.css \
+	websdr/web/pcm-worklet.js \
+	websdr/nginx/websdr.conf
 
-all: $(PKG) $(HUB) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
+all: $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
 $(PKG): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
@@ -125,12 +154,31 @@ net/src/netutil.o: net/src/netutil.c net/include/netutil.h
 net/src/subs.o: net/src/subs.c net/include/subs.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
+# Static (non-PIC) rxclient, for websdr-server. soapy-net links a separate
+# PIC copy (soapy-net/rxclient.pic.o) for its .so; this is the plain object
+# for a regular executable.
+net/src/rxclient.o: net/src/rxclient.c net/include/rxclient.h \
+                     net/include/iq_frame.h net/include/iq_wire.h src/ring.h
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
+
 net/src/hub.o: net/src/hub.c net/include/iq_frame.h net/include/iq_wire.h \
                net/include/subs.h src/ftdev.h src/civ.h src/ring.h
 	$(CC) $(CFLAGS) $(NET_CFLAGS) -c -o $@ $<
 
 $(HUB): $(HUB_OBJ)
 	$(CC) $(CFLAGS) -o $@ $(HUB_OBJ) $(LDLIBS)
+
+#
+# websdr-server objects. All websdr/src/*.c depend on their own headers plus
+# whichever of net/include (rxclient/iq_wire) or src/ (none directly -- the
+# daemon never touches ftdev/civ) they include; a single pattern rule with
+# the combined include path covers every unit here.
+#
+websdr/src/%.o: websdr/src/%.c
+	$(CC) $(CFLAGS) $(WEBSDR_CFLAGS) -c -o $@ $<
+
+$(WEBSDR): $(WEBSDR_OBJ)
+	$(CC) $(CFLAGS) -o $@ $(WEBSDR_OBJ) $(WEBSDR_LIBS)
 
 tools/ftprobe: tools/ftprobe.c
 	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
@@ -246,7 +294,9 @@ dist: $(DIST_FILES)
 	@rm -rf $(DISTNAME)
 	@mkdir -p $(DISTNAME)/src $(DISTNAME)/tools $(DISTNAME)/soapy \
 	          $(DISTNAME)/soapy-net \
-	          $(DISTNAME)/net/include $(DISTNAME)/net/src
+	          $(DISTNAME)/net/include $(DISTNAME)/net/src \
+	          $(DISTNAME)/websdr/include $(DISTNAME)/websdr/src \
+	          $(DISTNAME)/websdr/web $(DISTNAME)/websdr/nginx
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \
 		cp $$f $(DISTNAME)/$$f; \
@@ -257,7 +307,7 @@ dist: $(DIST_FILES)
 	@echo "created $(DISTNAME).tar.gz"
 
 clean:
-	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) tools/ftprobe tools/iqcheck tools/iqnet
+	rm -f $(PKG) $(OBJ) $(HUB) $(HUB_OBJ) $(WEBSDR) $(WEBSDR_OBJ) tools/ftprobe tools/iqcheck tools/iqnet
 	rm -f $(SOAPY_MOD) soapy/*.pic.o
 	rm -f $(SOAPYNET_MOD) soapy-net/*.pic.o
 	rm -f core core.*
