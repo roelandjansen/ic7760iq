@@ -23,7 +23,7 @@ proving the pipeline before the remaining DSP is correct.**
 websdr/
   include/   iqbus.h dsp.h demod.h agc.h meter.h waterfall.h
              control.h downlink.h ws.h client.h
-  src/       main.c iqbus.c ws.c control.c client.c
+  src/       websdr_main.c iqbus.c ws.c control.c client.c
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
@@ -119,9 +119,9 @@ DSP, in rough priority order for making the audio actually correct:
 
 Non-DSP loose ends:
 
-- `main.c`'s `DEFAULT_HUB_PORT` (7761) is a placeholder — confirm against
+- `websdr_main.c`'s `DEFAULT_HUB_PORT` (7761) is a placeholder — confirm against
   `net/hub-operator-guide.md`'s actual listen-mode port before first run.
-- `main.c`'s client-slot reject path just closes the socket on the 6th
+- `websdr_main.c`'s client-slot reject path just closes the socket on the 6th
   connection; a proper HTTP 503 (or a WS close frame with a reason) before
   closing would be friendlier to the browser's error reporting.
 - No auth on the WS endpoint itself — relies entirely on network placement
@@ -135,7 +135,7 @@ Non-DSP loose ends:
 ## 4. Fixed design decisions (not TODO, deliberate)
 
 - **Max 5 concurrent clients** (`WS_MAX_CLIENTS` in client.h), enforced by
-  `main.c`'s accept loop. Each client is a full DSP chain; this is a real
+  `websdr_main.c`'s accept loop. Each client is a full DSP chain; this is a real
   CPU multiplier, not just a connection count.
 - **Volume is 100% client-side** (`GainNode` in app.js) — never touches the
   server, zero round-trip.
@@ -158,3 +158,13 @@ Fill in loose part (2) — per-mode demod — since it's what makes each mode
 audible/correct rather than every mode outputting AM-style magnitude. AM
 itself is nearly free at that point (magnitude + DC block, close to what's
 already there); USB/LSB (Hilbert FIR) is the one with the most design work.
+
+## 6. Housekeeping (20260713)
+
+- `websdr/src/main.c` renamed to `websdr/src/websdr_main.c`. The old name
+  collided with the *root* `main.c` (the rig producer / M3 CLI) closely
+  enough that a plain-copy merge overwrote one with the other twice in a
+  row. Renaming removes the possibility rather than relying on care.
+- `websdr/test/halfband_check.c` restored to its intended location (had
+  briefly ended up in `websdr/src/` after a delivery that included the
+  file but not the updated `Makefile`/dist paths alongside it).

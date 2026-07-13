@@ -50,7 +50,7 @@ HUB_OBJ    := net/src/hub.o net/src/iq_frame.o net/src/subs.o net/src/netutil.o 
 WEBSDR        := websdr-server
 WEBSDR_CFLAGS := -Inet/include -Iwebsdr/include
 WEBSDR_LIBS   := -lpthread -lm
-WEBSDR_OBJ    := websdr/src/main.o websdr/src/iqbus.o websdr/src/ws.o \
+WEBSDR_OBJ    := websdr/src/websdr_main.o websdr/src/iqbus.o websdr/src/ws.o \
                   websdr/src/control.o websdr/src/client.o \
                   websdr/src/dsp_nco.o websdr/src/dsp_filter.o \
                   websdr/src/demod.o websdr/src/agc.o websdr/src/meter.o \
@@ -119,12 +119,13 @@ DIST_FILES = \
 	websdr/include/agc.h websdr/include/meter.h websdr/include/waterfall.h \
 	websdr/include/control.h websdr/include/downlink.h websdr/include/ws.h \
 	websdr/include/client.h \
-	websdr/src/main.c websdr/src/iqbus.c websdr/src/ws.c \
+	websdr/src/websdr_main.c websdr/src/iqbus.c websdr/src/ws.c \
 	websdr/src/control.c websdr/src/client.c websdr/src/dsp_nco.c \
 	websdr/src/dsp_filter.c websdr/src/demod.c websdr/src/agc.c \
 	websdr/src/meter.c websdr/src/waterfall.c \
 	websdr/web/index.html websdr/web/app.js websdr/web/style.css \
 	websdr/web/pcm-worklet.js \
+	websdr/test/halfband_check.c \
 	websdr/nginx/websdr.conf
 
 all: $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
@@ -296,7 +297,8 @@ dist: $(DIST_FILES)
 	          $(DISTNAME)/soapy-net \
 	          $(DISTNAME)/net/include $(DISTNAME)/net/src \
 	          $(DISTNAME)/websdr/include $(DISTNAME)/websdr/src \
-	          $(DISTNAME)/websdr/web $(DISTNAME)/websdr/nginx
+	          $(DISTNAME)/websdr/web $(DISTNAME)/websdr/nginx \
+	          $(DISTNAME)/websdr/test
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \
 		cp $$f $(DISTNAME)/$$f; \
