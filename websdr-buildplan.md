@@ -7,11 +7,12 @@ Host: Linux (openSUSE Tumbleweed target), C only, no Python/Perl
 Status: **Scaffold complete and building clean (`-Wall -Wextra`, zero
 warnings). Plumbing (hub subscribe, broadcast IQ bus, WS handshake/framing,
 control parsing, client lifecycle, Makefile integration, browser client,
-nginx vhost) is real and runnable end to end. Halfband decimator and
-per-mode demod (AM/FM/USB/LSB/CW/CW-R) are both real and numerically
-verified -- see "Loose parts" §1-2. Remaining DSP math (AGC, meter,
-waterfall FFT, a proper anti-aliased resampler) is stubbed. Audio is now
-correctly demodulated per mode, not just band-limited placeholder content.**
+nginx vhost) is real and runnable end to end. Halfband decimator, per-mode
+demod (AM/FM/USB/LSB/CW/CW-R), AGC, and meter are all real and numerically
+verified -- see "Loose parts" §1-4. Remaining: waterfall FFT (currently a
+flat placeholder) and a proper anti-aliased resampler (currently a crude
+integer stride pick). Audio is correctly demodulated, level-controlled, and
+metered end to end; only the waterfall display and resample quality remain.**
 
 ---
 
@@ -25,9 +26,9 @@ websdr/
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
-  test/      halfband_check.c, ssb_check.c  (throwaway numeric checks, not
-                                 in the Makefile -- same spirit as
-                                 tools/iqcheck.c; build ad hoc: cc
+  test/      halfband_check.c, ssb_check.c, agc_meter_check.c  (throwaway
+                                 numeric checks, not in the Makefile -- same
+                                 spirit as tools/iqcheck.c; build ad hoc: cc
                                  -Iwebsdr/include -o websdr/test/NAME
                                  websdr/test/NAME.c websdr/src/*.c -lm)
 ```
@@ -122,17 +123,30 @@ DSP, in rough priority order for making the audio actually correct:
    at this point in the chain. The browser side (app.js `resample()`) is
    also linear-interpolation for the same reason and could stand replacing
    together.
-4. **AGC** (agc.h/agc.c) — `agc_apply()` body: envelope-follow, smooth
-   `gain` toward `target_level` using `attack_coeff`/`decay_coeff`
-   (already computed in `agc_init()`), apply, clamp to `max_gain`.
-5. **Meter** (meter.h/meter.c) — `meter_update()` body: RMS -> dBFS, plus
-   peak-hold ballistics (fast rise, slow decay).
+4. ~~**AGC**~~ **DONE (20260713).** Gain-based envelope follower (same
+   shape as CuteSDR-derived AGCs): per-sample desired gain toward
+   `target_level`, smoothed by `attack_coeff` (falling, fast — 5 ms) or
+   `decay_coeff` (rising, slow — 500 ms), clamped to `max_gain`. Verified
+   with `websdr/test/agc_meter_check.c`: a loud (amplitude 1.0) tone
+   converges gain to 0.31 (settled output peak 0.307, close to
+   `target_level`); a quiet (amplitude 0.001) tone converges gain to 63.99
+   (clamped at `max_gain`=64, settled output peak 0.064 = 0.001×64 exactly,
+   confirming the ceiling holds rather than chasing an unreachable target);
+   attack halves gain in 44 samples (3.7 ms) after a sudden loud onset,
+   confirming attack is genuinely fast relative to the 500 ms decay.
+   `client.c`'s `dl_meter_payload.agc_gain_db` now reports the real
+   `20*log10f(gain)` instead of the hardcoded 0 dB placeholder.
+5. ~~**Meter**~~ **DONE (20260713).** RMS over the block → dBFS, plus
+   peak-hold with instant rise and a fixed 20 dB/s release (classic S-meter
+   ballistics), timed against the actual sample rate so it's independent of
+   block size. Verified with the same `agc_meter_check.c`: a full-scale
+   sine measures -3.014 dBFS (textbook value for RMS of a unit sine is
+   -3.01 dBFS), a -20 dBFS-peak sine measures -23.014 dBFS (-20 - 3.01,
+   as expected) — both essentially exact.
 6. **Waterfall FFT** (waterfall.c) — `waterfall_thread()` currently
    publishes an all-floor snapshot every interval. Needs a windowed
    radix-2 FFT over the pulled block (same shape as the existing
    `tools/iqcheck.c` FFT), magnitude -> dB, scaled into `bins[]`.
-7. **`dl_meter_payload.agc_gain_db`** in client.c is hardcoded to 0 dB —
-   trivial once (4) exposes a real linear gain to convert with `log10f`.
 
 Non-DSP loose ends:
 
@@ -171,10 +185,10 @@ Non-DSP loose ends:
 
 ## 5. Next step
 
-Fill in loose part (4) — AGC — since audio is now correctly demodulated per
-mode and a strong or weak signal currently plays back at whatever raw level
-the demod produces, unclamped. Meter (5) is a natural companion (same block,
-same "measure signal level" work) and worth doing alongside it.
+Fill in loose part (6) — waterfall FFT — since it's the only remaining
+piece that's still a pure placeholder (flat floor) rather than a real,
+verified implementation; the resampler (3) is a quality improvement on
+something already functional, waterfall is currently non-functional.
 
 ## 6. Housekeeping (20260713)
 

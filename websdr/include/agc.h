@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Roeland (PA3MET)
 // agc.h  --  per-client audio AGC, applied after demod, before PCM encode.
-//
-// TODO (loose part, not yet filled in): agc_apply() body -- attack/decay
-// envelope follower driving a smoothed gain toward target_level. Structure
-// and coefficients (computed from sample rate) are set up in agc_init() so
-// the shape of the state is fixed now; only the per-sample math is missing.
 
 #ifndef WEBSDR_AGC_H
 #define WEBSDR_AGC_H
@@ -28,7 +23,10 @@ struct agc_state {
 void agc_init(struct agc_state *a, float audio_rate_hz);
 
 //
-// In-place gain adjustment of n audio samples. TODO: body.
+// In-place gain adjustment of n audio samples: per-sample envelope-follow
+// toward a gain that would put |audio[k]| at target_level, smoothed by
+// attack_coeff (gain falling, i.e. signal got louder) or decay_coeff (gain
+// rising, i.e. signal got quieter or silent), clamped to max_gain.
 //
 
 void agc_apply(struct agc_state *a, float *audio, size_t n);

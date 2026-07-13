@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -117,18 +118,19 @@ int ws_client_start(struct ws_client *c, int fd, int slot, struct iqbus *bus,
 	// demod operates at the post-decimate rate, not the raw bus rate --
 	// see the rate-plan comment at the top of this file. Same derivation
 	// ws_client_thread() uses for buffer sizing (duplicated here since
-	// demod_init() needs it before the thread body runs).
+	// demod_init()/meter_init() need it before the thread body runs).
+	double demod_rate;
 	{
 		uint32_t decim_ratio = 1u << WS_CLIENT_DECIM_STAGES;
 		uint32_t intermediate_rate = sr / decim_ratio;
 		uint32_t audio_stride = intermediate_rate / WS_CLIENT_AUDIO_RATE_HZ;
 		if (audio_stride < 1) audio_stride = 1;
-		double demod_rate = (double)intermediate_rate / (double)audio_stride;
+		demod_rate = (double)intermediate_rate / (double)audio_stride;
 		demod_init(&c->demod, start_mode, start_bw_hz, demod_rate);
 	}
 
-	agc_init(&c->agc, (float)WS_CLIENT_AUDIO_RATE_HZ);
-	meter_init(&c->meter);
+	agc_init(&c->agc, (float)demod_rate);
+	meter_init(&c->meter, (float)demod_rate);
 
 	if (pthread_create(&c->thread, NULL, ws_client_thread, c) != 0)
 		return -1;
@@ -227,11 +229,10 @@ void *ws_client_thread(void *arg)
 		if (ws_send(c->fd, WS_OP_BINARY, audio_frame, 1 + n_audio * sizeof(int16_t)) != 0)
 			break;
 
-		struct dl_meter_payload mp = { .dbfs = c->meter.dbfs, .agc_gain_db = 20.0f * 0.0f };
-		// TODO: agc_gain_db above is a placeholder 0 dB until agc_apply
-		// actually tracks/exposes its gain in dB; c->agc.gain exists
-		// (linear) but converting needs log10f, deferred with the rest
-		// of the AGC body.
+		struct dl_meter_payload mp = {
+			.dbfs = c->meter.dbfs,
+			.agc_gain_db = 20.0f * log10f(c->agc.gain),
+		};
 		uint8_t meter_frame[1 + sizeof(mp)];
 		meter_frame[0] = DL_TYPE_METER;
 		memcpy(meter_frame + 1, &mp, sizeof(mp));
