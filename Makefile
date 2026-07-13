@@ -126,6 +126,7 @@ DIST_FILES = \
 	websdr/web/index.html websdr/web/app.js websdr/web/style.css \
 	websdr/web/pcm-worklet.js \
 	websdr/test/halfband_check.c \
+	websdr/test/ssb_check.c \
 	websdr/nginx/websdr.conf
 
 all: $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)

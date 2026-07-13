@@ -7,13 +7,11 @@ Host: Linux (openSUSE Tumbleweed target), C only, no Python/Perl
 Status: **Scaffold complete and building clean (`-Wall -Wextra`, zero
 warnings). Plumbing (hub subscribe, broadcast IQ bus, WS handshake/framing,
 control parsing, client lifecycle, Makefile integration, browser client,
-nginx vhost) is real and runnable end to end. Halfband decimator (loose
-part 1) is now real and numerically verified -- see "Loose parts" §1.
-Remaining DSP math (per-mode demod, AGC, meter, waterfall FFT, audio
-resampler) is stubbed. Running it today produces well-formed, correctly
-band-limited audio/meter/waterfall frames with placeholder demod content
-(AM-magnitude passthrough regardless of mode), not silence: useful for
-proving the pipeline before the remaining DSP is correct.**
+nginx vhost) is real and runnable end to end. Halfband decimator and
+per-mode demod (AM/FM/USB/LSB/CW/CW-R) are both real and numerically
+verified -- see "Loose parts" §1-2. Remaining DSP math (AGC, meter,
+waterfall FFT, a proper anti-aliased resampler) is stubbed. Audio is now
+correctly demodulated per mode, not just band-limited placeholder content.**
 
 ---
 
@@ -27,12 +25,11 @@ websdr/
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
-  test/      halfband_check.c  (throwaway numeric check, not in the
-                                 Makefile -- same spirit as tools/iqcheck.c;
-                                 build ad hoc: cc -Iwebsdr/include -o
-                                 websdr/test/halfband_check
-                                 websdr/test/halfband_check.c
-                                 websdr/src/dsp_filter.c -lm)
+  test/      halfband_check.c, ssb_check.c  (throwaway numeric checks, not
+                                 in the Makefile -- same spirit as
+                                 tools/iqcheck.c; build ad hoc: cc
+                                 -Iwebsdr/include -o websdr/test/NAME
+                                 websdr/test/NAME.c websdr/src/*.c -lm)
 ```
 
 Built via the top-level Makefile (`make websdr-server`, folded into the
@@ -93,18 +90,38 @@ DSP, in rough priority order for making the audio actually correct:
    at the 0.25×fs halfband cutoff (exactly the expected halfband property),
    -20 dB by 0.3×fs, better than -56 dB from 0.35×fs on. Direct-form, not
    polyphase (see dsp.h's note on why that tradeoff is fine here).
-2. **Per-mode demod** (demod.h/demod.c) — `demod_process()` currently
-   returns `|I,Q|` magnitude for every mode. Needed: AM envelope + DC
-   block, FM discriminator + de-emphasis, USB/LSB Hilbert-FIR filter
-   method, CW/CW-R product detector against `cw_bfo_hz` + narrow audio FIR.
-3. **Audio resampler** (client.c) — the final stage from "intermediate"
-   rate to `WS_CLIENT_AUDIO_RATE_HZ` is a crude integer stride pick
-   (`audio_stride`), not a real resampler. 1.92 MSps / 12 kHz = 160 =
-   2^5 * 5 — not a clean halfband-only ratio, so this needs either more
-   halfband stages (now cheap to add, same 19-tap design) plus a small
-   polyphase/CIC stage, or an FIR resampler after demod. The browser side
-   (app.js `resample()`) is also linear-interpolation for the same reason
-   and could stand replacing together.
+2. ~~**Per-mode demod**~~ **DONE (20260713).** AM (envelope + one-pole DC
+   block), FM (quadrature discriminator + 50 us de-emphasis), and a shared
+   "SSB core" for USB/LSB/CW/CW-R (31-tap Kaiser Hilbert transformer on Q +
+   matching delay line on I, `audio = I -+ Hilbert(Q)`; CW/CW-R add a small
+   BFO pre-shift). All modes get a generic post-demod one-pole audio LPF
+   driven by `bw_hz` (real filter control, gentle 6 dB/octave — not yet a
+   sharp CW/SSB filter, see demod.h's noted limitation). Required moving
+   the "decimate to audio rate" step to *before* demod instead of after
+   (client.c's rate plan) — the Hilbert FIR needs to run near audio rate to
+   have a flat response across the voice/CW band with a reasonable tap
+   count; at the old ~480 kHz intermediate rate the same filter's passband
+   barely reached a few kHz.
+   Verified against the real compiled code with `websdr/test/ssb_check.c`,
+   not just design math: 61.3 dB image rejection for both USB and LSB
+   (positive- vs negative-frequency synthetic test tones), and a clean
+   700 Hz CW/CW-R pitch (amplitude 0.79 at the pitch, <0.001 at DC or the
+   2nd harmonic) for a carrier sitting exactly on the tuned frequency. That
+   verification caught a real bug on the first pass: the CW BFO shift sign
+   was backwards (shifted the carrier into the sideband the selector
+   *rejects*, producing near-silence) — not something the design math alone
+   would have caught, since the Hilbert filter and image-rejection logic
+   were correct in isolation; only the BFO's shift *direction* was wrong.
+3. **Audio resampler** (client.c) — the "decimate to audio rate" stage is
+   still a crude integer stride pick (`audio_stride`) on the complex
+   baseband, not a real resampler — it moved earlier in the chain (now
+   before demod, see item 2) but is still unfiltered and still aliases.
+   1.92 MSps / 12 kHz = 160 = 2^5 * 5 — not a clean halfband-only ratio, so
+   this needs either more halfband stages (cheap to add, same 19-tap
+   design) plus a small polyphase/CIC stage, or a dedicated FIR resampler
+   at this point in the chain. The browser side (app.js `resample()`) is
+   also linear-interpolation for the same reason and could stand replacing
+   together.
 4. **AGC** (agc.h/agc.c) — `agc_apply()` body: envelope-follow, smooth
    `gain` toward `target_level` using `attack_coeff`/`decay_coeff`
    (already computed in `agc_init()`), apply, clamp to `max_gain`.
@@ -154,10 +171,10 @@ Non-DSP loose ends:
 
 ## 5. Next step
 
-Fill in loose part (2) — per-mode demod — since it's what makes each mode
-audible/correct rather than every mode outputting AM-style magnitude. AM
-itself is nearly free at that point (magnitude + DC block, close to what's
-already there); USB/LSB (Hilbert FIR) is the one with the most design work.
+Fill in loose part (4) — AGC — since audio is now correctly demodulated per
+mode and a strong or weak signal currently plays back at whatever raw level
+the demod produces, unclamped. Meter (5) is a natural companion (same block,
+same "measure signal level" work) and worth doing alongside it.
 
 ## 6. Housekeeping (20260713)
 

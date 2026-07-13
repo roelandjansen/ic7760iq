@@ -45,3 +45,16 @@ void nco_mix(struct nco *n, const int16_t *in_iq, cf32_t *out, size_t n_samples)
 
 	n->phase = phase;
 }
+
+void nco_rotate1(struct nco *n, cf32_t in, cf32_t *out)
+{
+	float c = (float)cos(n->phase);
+	float s = (float)sin(n->phase);
+
+	out->i = in.i * c - in.q * s;
+	out->q = in.i * s + in.q * c;
+
+	n->phase += n->phase_inc;
+	if (n->phase > M_PI)  n->phase -= WS_TWO_PI;
+	if (n->phase < -M_PI) n->phase += WS_TWO_PI;
+}

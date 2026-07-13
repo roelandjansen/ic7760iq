@@ -7,9 +7,11 @@
 // This header is the reusable, mode-independent half of that chain.
 //
 // TODO (loose parts, not yet filled in):
-//   - per-mode demod (demod.c), AGC (agc.c), meter (meter.c), waterfall FFT
-//     (waterfall.c), and the final audio-rate resample stage in client.c --
-//     halfband_decim2() itself is now a real filter (see dsp_filter.c)
+//   - AGC (agc.c), meter (meter.c), waterfall FFT (waterfall.c), and a
+//     proper anti-aliased resample stage in client.c (the complex-domain
+//     decimate down to audio rate is still an unfiltered integer stride
+//     pick -- see client.c's rate-plan comment). halfband_decim2() and
+//     per-mode demod (demod.c) are both real now.
 
 #ifndef WEBSDR_DSP_H
 #define WEBSDR_DSP_H
@@ -48,6 +50,15 @@ void nco_set_freq(struct nco *n, double freq_offset_hz, double sample_rate_hz);
 //
 
 void nco_mix(struct nco *n, const int16_t *in_iq, cf32_t *out, size_t n_samples);
+
+//
+// Single-sample complex rotate, advancing phase by one step -- used for the
+// CW/CW-R BFO shift in demod.c, which needs to rotate an already-baseband
+// cf32_t stream (nco_mix's contract is fixed to raw CS16 input, hence a
+// separate small entry point rather than overloading it).
+//
+
+void nco_rotate1(struct nco *n, cf32_t in, cf32_t *out);
 
 //
 // Halfband decimate-by-2 stage. Cascade K of these for a 2^K decimation

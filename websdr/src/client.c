@@ -2,15 +2,19 @@
 // Copyright (C) 2026 Roeland (PA3MET)
 // client.c  --  per-client thread: one browser, one DSP chain, one socket.
 //
-// Rate plan (TODO: revisit once real halfband taps land -- see dsp.h):
+// Rate plan:
 //   bus rate (1.92 MSps, fixed by iq_wire.h IQ_RATE_SPS)
 //     -> NCO mix (no rate change)
 //     -> WS_CLIENT_DECIM_STAGES halfband-by-2 stages -> "intermediate" rate
-//     -> demod (1:1, intermediate rate in and out)
-//     -> crude stride decimate -> ~WS_CLIENT_AUDIO_RATE_HZ (TODO: replace
-//        with a real polyphase resampler; 1.92 MSps / 12 kHz = 160 = 2^5*5,
-//        not a clean halfband-only ratio, hence the leftover integer stride
-//        after the halfband cascade)
+//     -> crude complex-domain stride decimate -> ~WS_CLIENT_AUDIO_RATE_HZ
+//        (TODO: replace with a real polyphase resampler; 1.92 MSps / 12 kHz
+//        = 160 = 2^5*5, not a clean halfband-only ratio, hence the leftover
+//        integer stride after the halfband cascade -- this still aliases
+//        whatever sits above the new Nyquist straight back down)
+//     -> demod (1:1, at the decimated rate -- USB/LSB/CW/CW-R's Hilbert
+//        core needs to run near audio rate to have a flat response across
+//        the voice/CW band with a reasonably small tap count; that's why
+//        this stride decimate now happens *before* demod, not after)
 //     -> AGC -> meter -> PCM16 -> DL_TYPE_AUDIO frame
 //
 // Control frames are drained with a non-blocking poll() at the top of every
@@ -109,7 +113,20 @@ int ws_client_start(struct ws_client *c, int fd, int slot, struct iqbus *bus,
 	nco_init(&c->nco, c->freq_offset_hz, sr);
 	for (int s = 0; s < WS_CLIENT_DECIM_STAGES; s++)
 		halfband_init(&c->hb[s]);
-	demod_init(&c->demod, start_mode, start_bw_hz);
+
+	// demod operates at the post-decimate rate, not the raw bus rate --
+	// see the rate-plan comment at the top of this file. Same derivation
+	// ws_client_thread() uses for buffer sizing (duplicated here since
+	// demod_init() needs it before the thread body runs).
+	{
+		uint32_t decim_ratio = 1u << WS_CLIENT_DECIM_STAGES;
+		uint32_t intermediate_rate = sr / decim_ratio;
+		uint32_t audio_stride = intermediate_rate / WS_CLIENT_AUDIO_RATE_HZ;
+		if (audio_stride < 1) audio_stride = 1;
+		double demod_rate = (double)intermediate_rate / (double)audio_stride;
+		demod_init(&c->demod, start_mode, start_bw_hz, demod_rate);
+	}
+
 	agc_init(&c->agc, (float)WS_CLIENT_AUDIO_RATE_HZ);
 	meter_init(&c->meter);
 
@@ -141,12 +158,12 @@ void *ws_client_thread(void *arg)
 	int16_t *raw = malloc(raw_chunk * 2 * sizeof(int16_t));
 	cf32_t  *bufA = malloc(raw_chunk * sizeof(cf32_t));
 	cf32_t  *bufB = malloc(raw_chunk * sizeof(cf32_t));
-	float   *audio_full = malloc(raw_chunk * sizeof(float));	// worst case, pre-stride
+	cf32_t  *baseband = malloc(WS_CLIENT_AUDIO_BLOCK * sizeof(cf32_t));
 	float   *audio = malloc(WS_CLIENT_AUDIO_BLOCK * sizeof(float));
 	int16_t *pcm = malloc(WS_CLIENT_AUDIO_BLOCK * sizeof(int16_t));
 	uint8_t *wf_bins = malloc(WATERFALL_N_BINS);
 
-	if (!raw || !bufA || !bufB || !audio_full || !audio || !pcm || !wf_bins)
+	if (!raw || !bufA || !bufB || !baseband || !audio || !pcm || !wf_bins)
 		goto out;	// allocation failure: nothing to serve, just exit
 
 	// One-time handshake text frame: tells the browser the actual output
@@ -182,17 +199,17 @@ void *ws_client_thread(void *arg)
 			cf32_t *tmp = cur; cur = nxt; nxt = tmp;
 		}
 
-		size_t n_audio_full = demod_process(&c->demod, cur, n, audio_full);
+		// Crude stride decimate to (near) audio rate, in the complex
+		// domain -- see the rate-plan comment at the top of this file
+		// for why this now happens before demod rather than after.
+		// TODO: unfiltered, still aliases (tracked as buildplan item 3).
+		size_t n_baseband = 0;
+		for (size_t k = 0; k < n && n_baseband < WS_CLIENT_AUDIO_BLOCK; k += audio_stride)
+			baseband[n_baseband++] = cur[k];
 
-		// Crude stride decimate to audio rate. TODO: replace with a
-		// real resampler (see rate-plan comment at the top of this
-		// file) -- this aliases whatever is above WS_CLIENT_AUDIO_HZ/2
-		// straight back down.
-		size_t n_audio = 0;
-		for (size_t k = 0; k < n_audio_full && n_audio < WS_CLIENT_AUDIO_BLOCK; k += audio_stride)
-			audio[n_audio++] = audio_full[k];
+		if (n_baseband == 0) continue;
 
-		if (n_audio == 0) continue;
+		size_t n_audio = demod_process(&c->demod, baseband, n_baseband, audio);
 
 		meter_update(&c->meter, audio, n_audio);
 		agc_apply(&c->agc, audio, n_audio);
@@ -234,6 +251,6 @@ void *ws_client_thread(void *arg)
 
 out:
 	free(raw); free(bufA); free(bufB);
-	free(audio_full); free(audio); free(pcm); free(wf_bins);
+	free(baseband); free(audio); free(pcm); free(wf_bins);
 	return NULL;
 }
