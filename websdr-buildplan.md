@@ -7,11 +7,13 @@ Host: Linux (openSUSE Tumbleweed target), C only, no Python/Perl
 Status: **Scaffold complete and building clean (`-Wall -Wextra`, zero
 warnings). Plumbing (hub subscribe, broadcast IQ bus, WS handshake/framing,
 control parsing, client lifecycle, Makefile integration, browser client,
-nginx vhost) is real and runnable end to end. DSP math (halfband taps,
-per-mode demod, AGC, meter, waterfall FFT, audio resampler) is stubbed —
-see "Loose parts" below. Running it today produces well-formed audio/meter/
-waterfall frames with placeholder content, not silence: useful for proving
-the pipeline before any one piece of DSP is correct.**
+nginx vhost) is real and runnable end to end. Halfband decimator (loose
+part 1) is now real and numerically verified -- see "Loose parts" §1.
+Remaining DSP math (per-mode demod, AGC, meter, waterfall FFT, audio
+resampler) is stubbed. Running it today produces well-formed, correctly
+band-limited audio/meter/waterfall frames with placeholder demod content
+(AM-magnitude passthrough regardless of mode), not silence: useful for
+proving the pipeline before the remaining DSP is correct.**
 
 ---
 
@@ -25,6 +27,12 @@ websdr/
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
+  test/      halfband_check.c  (throwaway numeric check, not in the
+                                 Makefile -- same spirit as tools/iqcheck.c;
+                                 build ad hoc: cc -Iwebsdr/include -o
+                                 websdr/test/halfband_check
+                                 websdr/test/halfband_check.c
+                                 websdr/src/dsp_filter.c -lm)
 ```
 
 Built via the top-level Makefile (`make websdr-server`, folded into the
@@ -77,10 +85,14 @@ only needs one text-in / three-binary-out frame shape.
 
 DSP, in rough priority order for making the audio actually correct:
 
-1. **Halfband decimator taps** (dsp.h/dsp_filter.c) — `halfband_decim2()`
-   currently picks every other sample with no anti-alias filtering at all.
-   Real coefficients are the first thing that needs to land; everything
-   downstream inherits the alias otherwise.
+1. ~~**Halfband decimator taps**~~ **DONE (20260712).** 19-tap Kaiser
+   (beta=5) windowed-sinc halfband lowpass, cutoff fs/4, DC-normalized —
+   coefficients + design notes in `dsp_filter.c`. Verified against the real
+   C implementation (not just the design math) with `websdr/test/
+   halfband_check.c`: flat passband to 0.15×fs, -0.91 dB at 0.2×fs, -6.02 dB
+   at the 0.25×fs halfband cutoff (exactly the expected halfband property),
+   -20 dB by 0.3×fs, better than -56 dB from 0.35×fs on. Direct-form, not
+   polyphase (see dsp.h's note on why that tradeoff is fine here).
 2. **Per-mode demod** (demod.h/demod.c) — `demod_process()` currently
    returns `|I,Q|` magnitude for every mode. Needed: AM envelope + DC
    block, FM discriminator + de-emphasis, USB/LSB Hilbert-FIR filter
@@ -89,9 +101,10 @@ DSP, in rough priority order for making the audio actually correct:
    rate to `WS_CLIENT_AUDIO_RATE_HZ` is a crude integer stride pick
    (`audio_stride`), not a real resampler. 1.92 MSps / 12 kHz = 160 =
    2^5 * 5 — not a clean halfband-only ratio, so this needs either more
-   halfband stages plus a small polyphase/CIC stage, or an FIR resampler
-   after demod. The browser side (app.js `resample()`) is also linear-
-   interpolation for the same reason and could stand replacing together.
+   halfband stages (now cheap to add, same 19-tap design) plus a small
+   polyphase/CIC stage, or an FIR resampler after demod. The browser side
+   (app.js `resample()`) is also linear-interpolation for the same reason
+   and could stand replacing together.
 4. **AGC** (agc.h/agc.c) — `agc_apply()` body: envelope-follow, smooth
    `gain` toward `target_level` using `attack_coeff`/`decay_coeff`
    (already computed in `agc_init()`), apply, clamp to `max_gain`.
@@ -141,5 +154,7 @@ Non-DSP loose ends:
 
 ## 5. Next step
 
-Fill in loose part (1) — halfband taps — since every other DSP TODO is
-downstream of it and currently operating on aliased input.
+Fill in loose part (2) — per-mode demod — since it's what makes each mode
+audible/correct rather than every mode outputting AM-style magnitude. AM
+itself is nearly free at that point (magnitude + DC block, close to what's
+already there); USB/LSB (Hilbert FIR) is the one with the most design work.

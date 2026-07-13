@@ -7,9 +7,9 @@
 // This header is the reusable, mode-independent half of that chain.
 //
 // TODO (loose parts, not yet filled in):
-//   - halfband filter taps (currently a placeholder passthrough in
-//     dsp_filter.c -- no actual anti-alias filtering happens yet)
-//   - pick cascade depth for 1.92 MSps -> ~12-48 kHz depending on mode
+//   - per-mode demod (demod.c), AGC (agc.c), meter (meter.c), waterfall FFT
+//     (waterfall.c), and the final audio-rate resample stage in client.c --
+//     halfband_decim2() itself is now a real filter (see dsp_filter.c)
 
 #ifndef WEBSDR_DSP_H
 #define WEBSDR_DSP_H
@@ -55,21 +55,30 @@ void nco_mix(struct nco *n, const int16_t *in_iq, cf32_t *out, size_t n_samples)
 // near the target rate for each mode's bandwidth before mode-specific
 // filtering narrows further).
 //
+// 19-tap windowed-sinc halfband lowpass (Kaiser, beta=5), cutoff at fs/4 --
+// see dsp_filter.c for the coefficient table and design notes. Direct-form
+// convolution over a shift register, not polyphase: correct, and cheap
+// enough at these block sizes/client counts (see iqbus.h's equivalent
+// note on iqbus's mutex vs lock-free tradeoff) -- a polyphase form that
+// skips the always-zero even-index taps would roughly halve the multiply
+// count if profiling ever shows this stage matters.
+//
 
-#define HALFBAND_TAPS 15	// placeholder tap count; TODO: real coefficients
+#define HALFBAND_TAPS 19
 
 struct halfband {
-	cf32_t hist[HALFBAND_TAPS];
+	cf32_t hist[HALFBAND_TAPS];	// shift register of raw (pre-decimate) input
 	int    hist_pos;
+	int    phase;			// 0/1, toggles per input sample; emit on 0
 };
 
 void halfband_init(struct halfband *h);
 
 //
-// Consumes n_in samples from in, writes up to n_in/2 samples to out.
-// Returns n_out. TODO: currently a naive pick-every-other-sample
-// (no anti-alias filtering) -- correct behaviour needs HALFBAND_TAPS real
-// coefficients convolved before the decimate-by-2 pick.
+// Consumes n_in samples from in, writes up to n_in/2 samples to out
+// (exactly n_in/2, rounding down if n_in is odd across calls -- phase
+// carries over between calls via h->phase, so an odd n_in on one call
+// does not desync the overall decimation). Returns n_out.
 //
 
 size_t halfband_decim2(struct halfband *h, const cf32_t *in, size_t n_in, cf32_t *out);
