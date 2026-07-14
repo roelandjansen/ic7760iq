@@ -19,6 +19,7 @@ VERSION := 0.3.0
 #
 PREFIX  ?= /usr/local
 BINDIR  := $(PREFIX)/bin
+WEBDIR  := $(PREFIX)/share/websdr/web
 INSTALL ?= install
 
 # Every executable produced by the default build. Deferred (=) so $(HUB),
@@ -129,7 +130,9 @@ DIST_FILES = \
 	websdr/test/ssb_check.c \
 	websdr/test/agc_meter_check.c \
 	websdr/test/waterfall_check.c \
-	websdr/nginx/websdr.conf
+	websdr/test/resample_check.c \
+	websdr/nginx/websdr.conf \
+	websdr/systemd/websdr-server.service
 
 all: $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)
 
@@ -280,10 +283,24 @@ install: $(BIN_PROGS)
 	@echo "installed: $(BIN_PROGS) -> $(DESTDIR)$(BINDIR)"
 	@test -f "$(SOAPY_MOD)"    && $(MAKE) install-soapy     || true
 	@test -f "$(SOAPYNET_MOD)" && $(MAKE) install-soapy-net || true
+	$(MAKE) install-web
 
 #
-# Reverse `install`. Removes the binaries from $(BINDIR) and the modules from
-# the Soapy ABI dir if present. Leaves the (possibly shared) directories.
+# websdr's static browser client (index.html/app.js/pcm-worklet.js/style.css)
+# -- $(DESTDIR)$(WEBDIR), matching the `root` directive in
+# websdr/nginx/websdr.conf's example vhost. Folded into `install` above;
+# also callable standalone for a web-assets-only refresh.
+#
+install-web:
+	$(INSTALL) -d "$(DESTDIR)$(WEBDIR)"
+	$(INSTALL) -m 0644 websdr/web/index.html websdr/web/app.js \
+		websdr/web/pcm-worklet.js websdr/web/style.css "$(DESTDIR)$(WEBDIR)/"
+	@echo "installed: websdr/web/* -> $(DESTDIR)$(WEBDIR)"
+
+#
+# Reverse `install`. Removes the binaries from $(BINDIR), the modules from
+# the Soapy ABI dir if present, and the web assets from $(WEBDIR). Leaves
+# the (possibly shared) directories.
 #
 uninstall:
 	rm -f $(addprefix $(DESTDIR)$(BINDIR)/,$(notdir $(BIN_PROGS)))
@@ -292,6 +309,9 @@ uninstall:
 		"$(SOAPY_MODDIR)/$(notdir $(SOAPY_MOD))" \
 		"$(SOAPY_MODDIR)/$(notdir $(SOAPYNET_MOD))"; \
 		echo "removed any modules from $(SOAPY_MODDIR)"; } || true
+	rm -f "$(DESTDIR)$(WEBDIR)"/index.html "$(DESTDIR)$(WEBDIR)"/app.js \
+		"$(DESTDIR)$(WEBDIR)"/pcm-worklet.js "$(DESTDIR)$(WEBDIR)"/style.css
+	@echo "removed web assets from $(DESTDIR)$(WEBDIR)"
 
 
 dist: $(DIST_FILES)
@@ -301,6 +321,7 @@ dist: $(DIST_FILES)
 	          $(DISTNAME)/net/include $(DISTNAME)/net/src \
 	          $(DISTNAME)/websdr/include $(DISTNAME)/websdr/src \
 	          $(DISTNAME)/websdr/web $(DISTNAME)/websdr/nginx \
+	          $(DISTNAME)/websdr/systemd \
 	          $(DISTNAME)/websdr/test
 	@for f in $(DIST_FILES); do \
 		mkdir -p $(DISTNAME)/`dirname $$f`; \

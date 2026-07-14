@@ -5,17 +5,22 @@
 // Rate plan:
 //   bus rate (1.92 MSps, fixed by iq_wire.h IQ_RATE_SPS)
 //     -> NCO mix (no rate change)
-//     -> WS_CLIENT_DECIM_STAGES halfband-by-2 stages -> "intermediate" rate
-//     -> crude complex-domain stride decimate -> ~WS_CLIENT_AUDIO_RATE_HZ
-//        (TODO: replace with a real polyphase resampler; 1.92 MSps / 12 kHz
-//        = 160 = 2^5*5, not a clean halfband-only ratio, hence the leftover
-//        integer stride after the halfband cascade -- this still aliases
-//        whatever sits above the new Nyquist straight back down)
-//     -> demod (1:1, at the decimated rate -- USB/LSB/CW/CW-R's Hilbert
-//        core needs to run near audio rate to have a flat response across
-//        the voice/CW band with a reasonably small tap count; that's why
-//        this stride decimate now happens *before* demod, not after)
+//     -> WS_CLIENT_DECIM_STAGES (5) halfband-by-2 stages -> 60 kSps
+//        (ratio 2^5 = 32: 1920000/32 = 60000)
+//     -> one decim5_process() stage -> 12 kSps exactly (ratio 5: 60000/5
+//        = 12000 = WS_CLIENT_AUDIO_RATE_HZ, no truncation/remainder --
+//        1.92 MSps / 12 kHz = 160 = 2^5*5 factors cleanly into exactly
+//        this split, which is why 5 halfband stages was the right choice
+//        rather than 2)
+//     -> demod (1:1, at 12 kSps -- USB/LSB/CW/CW-R's Hilbert core needs to
+//        run near audio rate to have a flat response across the voice/CW
+//        band with a reasonably small tap count; that's why decimation
+//        happens *before* demod, not after)
 //     -> AGC -> meter -> PCM16 -> DL_TYPE_AUDIO frame
+//
+// Every stage in this chain is now a real, verified anti-alias filter --
+// see dsp_filter.c's halfband/decim5 design notes and websdr/test/
+// halfband_check.c. The old crude integer-stride pick is gone.
 //
 // Control frames are drained with a non-blocking poll() at the top of every
 // iteration rather than a second thread, since both control-in and audio-out
@@ -38,10 +43,12 @@
 
 //
 // Raw wideband samples pulled per iteration. Sized so that after the
-// halfband cascade + crude stride decimate, roughly WS_CLIENT_AUDIO_BLOCK
-// audio samples come out -- see the rate plan above. Derived at connect
-// time in ws_client_thread() from the bus's actual sample rate rather than
-// hardcoded, so a future change to IQ_RATE_SPS doesn't silently desync this.
+// halfband cascade + decim5 stage, exactly WS_CLIENT_AUDIO_BLOCK complex
+// baseband samples come out -- see the rate plan above (total decimation
+// ratio 160 = 32*5, so raw_chunk = WS_CLIENT_AUDIO_BLOCK * 160). Derived at
+// connect time in ws_client_thread() from the bus's actual sample rate
+// rather than hardcoded, so a future change to IQ_RATE_SPS doesn't
+// silently desync this.
 //
 
 #define RAW_CHUNK_MAX (1u << 17)	// 128K wideband samples/iteration ceiling
@@ -114,20 +121,15 @@ int ws_client_start(struct ws_client *c, int fd, int slot, struct iqbus *bus,
 	nco_init(&c->nco, c->freq_offset_hz, sr);
 	for (int s = 0; s < WS_CLIENT_DECIM_STAGES; s++)
 		halfband_init(&c->hb[s]);
+	decim5_init(&c->dec5);
 
 	// demod operates at the post-decimate rate, not the raw bus rate --
-	// see the rate-plan comment at the top of this file. Same derivation
-	// ws_client_thread() uses for buffer sizing (duplicated here since
-	// demod_init()/meter_init() need it before the thread body runs).
-	double demod_rate;
-	{
-		uint32_t decim_ratio = 1u << WS_CLIENT_DECIM_STAGES;
-		uint32_t intermediate_rate = sr / decim_ratio;
-		uint32_t audio_stride = intermediate_rate / WS_CLIENT_AUDIO_RATE_HZ;
-		if (audio_stride < 1) audio_stride = 1;
-		demod_rate = (double)intermediate_rate / (double)audio_stride;
-		demod_init(&c->demod, start_mode, start_bw_hz, demod_rate);
-	}
+	// see the rate-plan comment at the top of this file. For the fixed
+	// 1.92 MSps bus rate this is exactly WS_CLIENT_AUDIO_RATE_HZ (12000);
+	// computed rather than hardcoded so a future change to IQ_RATE_SPS
+	// doesn't silently desync this.
+	double demod_rate = (double)sr / (double)(1u << WS_CLIENT_DECIM_STAGES) / DECIM5_RATIO;
+	demod_init(&c->demod, start_mode, start_bw_hz, demod_rate);
 
 	agc_init(&c->agc, (float)demod_rate);
 	meter_init(&c->meter, (float)demod_rate);
@@ -149,12 +151,9 @@ void *ws_client_thread(void *arg)
 	struct ws_client *c = arg;
 
 	uint32_t sr = c->bus->sample_rate ? c->bus->sample_rate : 1920000;
-	uint32_t decim_ratio = 1u << WS_CLIENT_DECIM_STAGES;
-	uint32_t intermediate_rate = sr / decim_ratio;
-	uint32_t audio_stride = intermediate_rate / WS_CLIENT_AUDIO_RATE_HZ;
-	if (audio_stride < 1) audio_stride = 1;	// degenerate guard
+	uint32_t decim_ratio = 1u << WS_CLIENT_DECIM_STAGES;	// 32
 
-	size_t raw_chunk = (size_t)WS_CLIENT_AUDIO_BLOCK * audio_stride * decim_ratio;
+	size_t raw_chunk = (size_t)WS_CLIENT_AUDIO_BLOCK * DECIM5_RATIO * decim_ratio;
 	if (raw_chunk > RAW_CHUNK_MAX) raw_chunk = RAW_CHUNK_MAX;
 
 	int16_t *raw = malloc(raw_chunk * 2 * sizeof(int16_t));
@@ -169,10 +168,10 @@ void *ws_client_thread(void *arg)
 		goto out;	// allocation failure: nothing to serve, just exit
 
 	// One-time handshake text frame: tells the browser the actual output
-	// sample rate (audio_stride truncates, so this can be a little off
-	// nominal WS_CLIENT_AUDIO_RATE_HZ -- see the rate-plan comment above).
+	// sample rate. Exact now (12000 for the fixed 1.92 MSps bus rate,
+	// via the 2^5*5 split above) rather than the old truncated estimate.
 	{
-		uint32_t actual_rate = intermediate_rate / audio_stride;
+		uint32_t actual_rate = sr / decim_ratio / DECIM5_RATIO;
 		char hello[64];
 		int n = snprintf(hello, sizeof(hello), "rate=%u;bands=%d",
 		                  actual_rate, (int)(sr / 2));
@@ -188,6 +187,7 @@ void *ws_client_thread(void *arg)
 		if (overrun) {
 			for (int s = 0; s < WS_CLIENT_DECIM_STAGES; s++)
 				halfband_init(&c->hb[s]);
+			decim5_init(&c->dec5);
 			continue;
 		}
 		if (got == 0) continue;
@@ -201,14 +201,7 @@ void *ws_client_thread(void *arg)
 			cf32_t *tmp = cur; cur = nxt; nxt = tmp;
 		}
 
-		// Crude stride decimate to (near) audio rate, in the complex
-		// domain -- see the rate-plan comment at the top of this file
-		// for why this now happens before demod rather than after.
-		// TODO: unfiltered, still aliases (tracked as buildplan item 3).
-		size_t n_baseband = 0;
-		for (size_t k = 0; k < n && n_baseband < WS_CLIENT_AUDIO_BLOCK; k += audio_stride)
-			baseband[n_baseband++] = cur[k];
-
+		size_t n_baseband = decim5_process(&c->dec5, cur, n, baseband);
 		if (n_baseband == 0) continue;
 
 		size_t n_audio = demod_process(&c->demod, baseband, n_baseband, audio);

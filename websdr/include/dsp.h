@@ -7,11 +7,8 @@
 // This header is the reusable, mode-independent half of that chain.
 //
 // TODO (loose parts, not yet filled in):
-//   - AGC (agc.c), meter (meter.c), waterfall FFT (waterfall.c), and a
-//     proper anti-aliased resample stage in client.c (the complex-domain
-//     decimate down to audio rate is still an unfiltered integer stride
-//     pick -- see client.c's rate-plan comment). halfband_decim2() and
-//     per-mode demod (demod.c) are both real now.
+//   - none in this header. AGC (agc.c), meter (meter.c), waterfall FFT
+//     (waterfall.c), halfband_decim2(), and decim5_process() are all real.
 
 #ifndef WEBSDR_DSP_H
 #define WEBSDR_DSP_H
@@ -93,6 +90,40 @@ void halfband_init(struct halfband *h);
 //
 
 size_t halfband_decim2(struct halfband *h, const cf32_t *in, size_t n_in, cf32_t *out);
+
+//
+// Decimate-by-5 anti-alias stage -- the non-power-of-2 remainder of
+// 1.92 MSps / 12 kHz = 160 = 2^5 * 5. Five halfband_decim2() stages handle
+// the 2^5=32 part (1.92 MSps -> 60 kSps); this handles the final *5 down to
+// exactly 12 kHz, with a real windowed-sinc lowpass rather than the old
+// unfiltered stride pick.
+//
+// 63-tap windowed-sinc lowpass (Kaiser, beta=6), cutoff at fs/10 (the new
+// Nyquist for a /5 decimation) -- see dsp_filter.c for the coefficient
+// table and design notes. Same direct-form shift-register convolution
+// shape as halfband_decim2(), just not restricted to a halfband's sparse
+// tap pattern (decimate-by-5 has no equivalent "every other tap is zero"
+// structure to exploit).
+//
+
+#define DECIM5_TAPS  63
+#define DECIM5_RATIO 5
+
+struct decim5 {
+	cf32_t hist[DECIM5_TAPS];	// shift register of raw (pre-decimate) input
+	int    hist_pos;
+	int    phase;			// 0..DECIM5_RATIO-1, emit on 0
+};
+
+void decim5_init(struct decim5 *d);
+
+//
+// Consumes n_in samples from in, writes up to n_in/5 samples to out (phase
+// carries over between calls, same contract as halfband_decim2()). Returns
+// n_out.
+//
+
+size_t decim5_process(struct decim5 *d, const cf32_t *in, size_t n_in, cf32_t *out);
 
 //
 // Generic real-valued FIR, used post-demod for audio-band shaping (CW

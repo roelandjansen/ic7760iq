@@ -29,8 +29,10 @@
 //
 
 #define WS_CLIENT_AUDIO_RATE_HZ   12000	// post-demod audio rate; FM widens its own filter within this
-#define WS_CLIENT_DECIM_STAGES    2		// halfband cascade depth: 1.92 MSps -> 480 kSps -> 120 kSps
-						// TODO: confirm final stage count once real halfband taps land
+#define WS_CLIENT_DECIM_STAGES    5		// halfband cascade depth: 1.92 MSps -> 60 kSps (ratio 32)
+						// paired with one decim5 stage (ratio 5) below for the
+						// full 1.92 MSps / 12 kHz = 160 = 2^5*5 -- see client.c's
+						// rate-plan comment
 #define WS_CLIENT_AUDIO_BLOCK     512		// audio samples per DL_TYPE_AUDIO frame
 #define WS_MAX_CLIENTS            5		// hard cap, enforced by main.c's accept loop
 
@@ -46,6 +48,7 @@ struct ws_client {
 
 	struct nco          nco;
 	struct halfband     hb[WS_CLIENT_DECIM_STAGES];
+	struct decim5       dec5;		// final /5 stage, after the halfband cascade
 	struct demod_state  demod;
 	struct agc_state    agc;
 	struct meter_state  meter;

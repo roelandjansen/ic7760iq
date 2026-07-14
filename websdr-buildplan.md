@@ -4,15 +4,15 @@ Date: 20260712
 Depends on: ic7760iq hub (net/), running and reachable
 Host: Linux (openSUSE Tumbleweed target), C only, no Python/Perl
 
-Status: **Scaffold complete and building clean (`-Wall -Wextra`, zero
-warnings). Plumbing (hub subscribe, broadcast IQ bus, WS handshake/framing,
-control parsing, client lifecycle, Makefile integration, browser client,
-nginx vhost) is real and runnable end to end. Halfband decimator, per-mode
-demod (AM/FM/USB/LSB/CW/CW-R), AGC, meter, and the waterfall FFT are all
-real and numerically verified -- see "Loose parts" §1-5. Everything that
-was a placeholder is now real DSP; the one remaining loose part (a proper
-anti-aliased resampler) is a quality improvement on something already
-functional, not something that doesn't work yet.**
+Status: **All planned DSP loose parts are done and numerically verified.
+Halfband decimator, per-mode demod (AM/FM/USB/LSB/CW/CW-R), AGC, meter,
+waterfall FFT, and the resampler are all real -- see "Loose parts" §1-6.
+Building clean (`-Wall -Wextra`, zero warnings). The full chain (hub
+subscribe, broadcast IQ bus, NCO, 5x halfband + decim5 resample, per-mode
+demod, AGC, meter, waterfall, WS framing, browser client, nginx vhost) is
+real, runnable, and verified end to end. Remaining items are non-DSP
+housekeeping (see below) and quality refinements noted per-mode in demod.h,
+not missing functionality.**
 
 ---
 
@@ -26,22 +26,31 @@ websdr/
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
+  systemd/   websdr-server.service
   test/      halfband_check.c, ssb_check.c, agc_meter_check.c,
-             waterfall_check.c  (throwaway numeric checks, not in the
-                                 Makefile -- same spirit as tools/iqcheck.c;
-                                 build ad hoc: cc -Iwebsdr/include -o
-                                 websdr/test/NAME websdr/test/NAME.c
-                                 websdr/src/*.c -lm -lpthread)
+             waterfall_check.c, resample_check.c  (throwaway numeric checks,
+                                 not in the Makefile -- same spirit as
+                                 tools/iqcheck.c; build ad hoc: cc
+                                 -Iwebsdr/include -o websdr/test/NAME
+                                 websdr/test/NAME.c websdr/src/*.c -lm -lpthread)
 ```
 
 Built via the top-level Makefile (`make websdr-server`, folded into the
 default `all`). Reuses net/src/rxclient.c + iq_frame.c + netutil.c — the
 same hub client soapy-net links — so websdr-server needs no libusb and no
-SoapySDR: a pure sockets + pthread daemon.
+SoapySDR: a pure sockets + pthread daemon. `make install` also places the
+static web client at `$(PREFIX)/share/websdr/web` (see `install-web`
+target), matching `websdr/nginx/websdr.conf`'s `root` directive.
 
 ```
-./websdr-server -H cpc-cp-uyuni-001... -t <token> [-p 8765] [-f 0] [-M usb] [-b 2400]
+./websdr-server -H cpc-cp-uyuni-001... -T /etc/websdr/hub.token [-p 8765] [-f 0] [-M usb] [-b 2400]
 ```
+
+`-T tokenfile` (read the hub auth token from a file) is preferred over
+`-t token` for anything other than interactive testing — a token passed as
+a command-line argument is visible to any local user via `ps`/
+`/proc/<pid>/cmdline`. See section 7 for the full production deployment
+(systemd unit + nginx vhost).
 
 ## 2. Architecture
 
@@ -114,16 +123,24 @@ DSP, in rough priority order for making the audio actually correct:
    *rejects*, producing near-silence) — not something the design math alone
    would have caught, since the Hilbert filter and image-rejection logic
    were correct in isolation; only the BFO's shift *direction* was wrong.
-3. **Audio resampler** (client.c) — the "decimate to audio rate" stage is
-   still a crude integer stride pick (`audio_stride`) on the complex
-   baseband, not a real resampler — it moved earlier in the chain (now
-   before demod, see item 2) but is still unfiltered and still aliases.
-   1.92 MSps / 12 kHz = 160 = 2^5 * 5 — not a clean halfband-only ratio, so
-   this needs either more halfband stages (cheap to add, same 19-tap
-   design) plus a small polyphase/CIC stage, or a dedicated FIR resampler
-   at this point in the chain. The browser side (app.js `resample()`) is
-   also linear-interpolation for the same reason and could stand replacing
-   together.
+3. ~~**Audio resampler**~~ **DONE (20260713).** Extended the halfband
+   cascade from 2 to 5 stages (ratio 32: 1.92 MSps -> 60 kSps) and added a
+   sixth stage type, `decim5_process()` (ratio 5, 63-tap Kaiser windowed-
+   sinc lowpass, cutoff fs/10), landing exactly on 12 kSps with no
+   remainder -- 1.92 MSps / 12 kHz = 160 = 2^5*5 factors perfectly into
+   this split, which is why 5 halfband stages was the right choice over
+   the original 2. The old unfiltered integer-stride pick is gone;
+   `client.h`'s `WS_CLIENT_DECIM_STAGES` is now 5, and `struct ws_client`
+   carries a `struct decim5 dec5` alongside the halfband array.
+   Verified against the real compiled chain with `websdr/test/
+   resample_check.c`: exact 160:1 ratio (320000 samples in -> exactly 2000
+   out, not "close to"), and a frequency sweep through the *combined* 5x
+   halfband + decim5 chain shows flat response to 3 kHz, -6.00 dB exactly
+   at 6 kHz (the new 12 kHz rate's Nyquist, as designed), and better than
+   -70 dB from 9 kHz all the way out to 900 kHz (near the original 960 kHz
+   Nyquist) -- confirming the cascaded stages' own alias images stay
+   suppressed rather than one stage's output aliasing back through a later
+   stage.
 4. ~~**AGC**~~ **DONE (20260713).** Gain-based envelope follower (same
    shape as CuteSDR-derived AGCs): per-sample desired gain toward
    `target_level`, smoothed by `attack_coeff` (falling, fast — 5 ms) or
@@ -177,7 +194,18 @@ Non-DSP loose ends:
   revisit if this is ever exposed more broadly.
 - `websdr/web/app.js`'s waterfall color ramp and bin-to-pixel mapping are
   placeholder-reasonable, not tuned against real signal data yet — worth a
-  pass once (6) produces a real spectrum to look at.
+  pass now that (6) produces a real spectrum to look at.
+- `websdr/web/app.js`'s `resample()` (server's 12 kHz PCM up to the
+  browser's AudioContext device rate, typically 48 kHz) is still linear
+  interpolation. This is a different, much lower-stakes case than the old
+  server-side stride-decimate bug (3): it's an upsample by a small integer-
+  ish ratio for device compatibility, not a missing anti-alias filter on a
+  downsample, so the audible impact is minor -- but a proper resampler
+  would be a natural pairing if (3)'s quality bar is being matched
+  end to end.
+- ~~Hub auth token visible via `ps`/`/proc` when passed as `-t`~~
+  **addressed (20260713):** added `-T tokenfile`, which `websdr-server.service`
+  uses instead — see section 7.
 
 ## 4. Fixed design decisions (not TODO, deliberate)
 
@@ -201,11 +229,12 @@ Non-DSP loose ends:
 
 ## 5. Next step
 
-Fill in loose part (3) — the resampler. It's the last one left, and unlike
-the others it's a quality upgrade rather than a "doesn't work at all yet"
-fix: audio is already correctly demodulated, level-controlled, metered, and
-now visualized, just with an unfiltered integer-stride decimate sitting in
-the middle of the chain aliasing whatever's above the new Nyquist back down.
+All planned DSP is done and verified. What's left is the "Non-DSP loose
+ends" list above — confirming `DEFAULT_HUB_PORT`, a friendlier reject
+response on the 6th client, and the two minor `app.js` polish items — plus
+whatever surfaces from actually running this against the live hub and
+listening to it, which is the real test no amount of synthetic-tone
+verification substitutes for.
 
 ## 6. Housekeeping (20260713)
 
@@ -216,3 +245,63 @@ the middle of the chain aliasing whatever's above the new Nyquist back down.
 - `websdr/test/halfband_check.c` restored to its intended location (had
   briefly ended up in `websdr/src/` after a delivery that included the
   file but not the updated `Makefile`/dist paths alongside it).
+
+## 7. Deployment (20260713)
+
+Production config, ready for when a real certificate is in hand.
+
+```
+websdr/systemd/websdr-server.service   -- systemd unit
+websdr/nginx/websdr.conf               -- nginx vhost (TLS + reverse proxy)
+```
+
+**Order of operations:**
+
+1. `make install` — puts `websdr-server` at `$(PREFIX)/bin` (default
+   `/usr/local/bin`) and the static web client at `$(PREFIX)/share/websdr/web`
+   (new `install-web` target, folded into plain `install`). No sudo in the
+   Makefile itself — invoke with whatever rights the target prefix needs,
+   same convention as the rest of this project.
+2. Create the service user and token file:
+   ```
+   useradd --system --no-create-home --shell /usr/sbin/nologin websdr
+   mkdir -p /etc/websdr
+   printf '%s' 'YOUR_HUB_TOKEN' > /etc/websdr/hub.token
+   chown websdr:websdr /etc/websdr/hub.token
+   chmod 600 /etc/websdr/hub.token
+   ```
+3. Install and enable the unit:
+   ```
+   cp websdr/systemd/websdr-server.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now websdr-server
+   ```
+   Adjust `ExecStart`'s `-H`/`-P`/`-M`/`-b` in the unit file first if the
+   defaults (hub host, starting mode USB, default bandwidth) aren't right.
+4. Drop the certificate at the paths `websdr/nginx/websdr.conf` expects
+   (`/etc/nginx/ssl/websdr.local.pem` / `-key.pem`), or run `mkcert` as
+   described in that file's header comment, then adjust `server_name` to
+   match.
+5. `zypper install nginx` if not already present, install the vhost
+   (`/etc/nginx/vhosts.d/websdr.conf` or wherever the distro's `nginx.conf`
+   includes from), `systemctl enable --now nginx`.
+
+**Why a token file instead of a `-t` argument for the service:** a token
+passed as a command-line argument is visible to any local user via
+`ps`/`/proc/<pid>/cmdline`. `-T tokenfile` (new — see `websdr_main.c`)
+reads it from a file instead, which `websdr-server.service` uses,
+`chmod 600`'d and owned by the service user. `-t` is kept for quick
+interactive testing where that exposure doesn't matter.
+
+**systemd hardening applied:** `NoNewPrivileges`, `ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, kernel/cgroup protections,
+`RestrictAddressFamilies` (inet/inet6/unix only), `RestrictNamespaces`,
+`LockPersonality`, `MemoryDenyWriteExecute`, and `ReadOnlyPaths=/etc/websdr`
+for the token file. Standard systemd sandboxing for a network-facing daemon
+that only ever reads from the hub and writes nothing to disk.
+
+**Still manual, deliberately not automated here:** certificate provisioning
+itself (mkcert vs. an internal CA vs. something else is an environment
+choice, not something to bake into a committed config), and the
+`useradd`/`chown` steps above (system-user creation is a one-time,
+host-specific action, not a repeatable build artifact).

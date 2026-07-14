@@ -68,6 +68,46 @@ static void sleep_us(unsigned us)
 	nanosleep(&ts, NULL);
 }
 
+//
+// Reads the first line of `path` as the hub token, trimming a trailing
+// newline. Returned buffer is malloc'd and intentionally never freed --
+// this is a long-lived daemon, and the token needs to outlive parse_opts().
+// Preferred over -t for anything other than interactive testing: a token
+// passed as a command-line argument is visible to any local user via
+// `ps`/`/proc/<pid>/cmdline`; a token file can be chmod 600, root:websdr
+// or similar (see websdr/systemd/websdr-server.service for the intended
+// EnvironmentFile-free, file-based pattern).
+//
+
+static char *read_token_file(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		fprintf(stderr, "could not open token file %s: %s\n", path, strerror(errno));
+		return NULL;
+	}
+
+	char line[512];
+	if (!fgets(line, sizeof(line), f)) {
+		fprintf(stderr, "token file %s is empty\n", path);
+		fclose(f);
+		return NULL;
+	}
+	fclose(f);
+
+	size_t len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+		line[--len] = '\0';
+	if (len == 0) {
+		fprintf(stderr, "token file %s has no token on its first line\n", path);
+		return NULL;
+	}
+
+	char *tok = malloc(len + 1);
+	if (tok) memcpy(tok, line, len + 1);
+	return tok;
+}
+
 struct opts {
 	const char *hub_host;
 	int         hub_port;
@@ -83,8 +123,13 @@ struct opts {
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
-		"usage: %s -H hub_host [-P hub_port] -t token [-p listen_port]\n"
+		"usage: %s -H hub_host [-P hub_port] {-t token | -T tokenfile} [-p listen_port]\n"
 		"          [-f start_freq_offset_hz] [-M mode] [-b bw_hz] [-v]\n"
+		"  -t token      hub auth token, given directly (visible via ps/proc --\n"
+		"                fine for interactive testing, avoid for a running service)\n"
+		"  -T tokenfile  read the hub auth token from the first line of this file\n"
+		"                (preferred for systemd/production use -- see\n"
+		"                websdr/systemd/websdr-server.service)\n"
 		"  mode: am | fm | cw | cwr | usb | lsb   (default usb)\n",
 		argv0);
 }
@@ -99,11 +144,15 @@ static int parse_opts(int argc, char **argv, struct opts *o)
 	o->start_bw_hz = 0;	// 0 => demod_init applies the per-mode default
 
 	int c;
-	while ((c = getopt(argc, argv, "H:P:t:p:f:M:b:vh")) != -1) {
+	while ((c = getopt(argc, argv, "H:P:t:T:p:f:M:b:vh")) != -1) {
 		switch (c) {
 		case 'H': o->hub_host = optarg; break;
 		case 'P': o->hub_port = atoi(optarg); break;
 		case 't': o->token = optarg; break;
+		case 'T':
+			o->token = read_token_file(optarg);
+			if (!o->token) return -1;
+			break;
 		case 'p': o->listen_port = atoi(optarg); break;
 		case 'f': o->start_freq_offset_hz = (int32_t)atol(optarg); break;
 		case 'M':

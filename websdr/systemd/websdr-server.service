@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Roeland (PA3MET)
+#
+# systemd unit for websdr-server. Install with `make install` first (puts
+# the binary at /usr/local/bin/websdr-server, matching PREFIX in the
+# top-level Makefile), then:
+#
+#   useradd --system --no-create-home --shell /usr/sbin/nologin websdr
+#   mkdir -p /etc/websdr
+#   printf '%s' 'YOUR_HUB_TOKEN' > /etc/websdr/hub.token
+#   chown websdr:websdr /etc/websdr/hub.token
+#   chmod 600 /etc/websdr/hub.token
+#   cp websdr/systemd/websdr-server.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now websdr-server
+#
+# Adjust ExecStart's -H (hub host), -P (hub port, if not the default), -M
+# (starting mode) and -b (starting bandwidth) to taste. -T points at the
+# token file above rather than passing the token as a -t argument, which
+# would otherwise be visible to any local user via `ps`/`/proc/<pid>/cmdline`.
+#
+# websdr-server itself binds 127.0.0.1 only (see websdr_main.c's
+# DEFAULT_LISTEN_ADDR) -- nginx (websdr/nginx/websdr.conf) is the only
+# thing exposed on the LAN/VPN, terminating TLS and reverse-proxying the
+# WebSocket to this service.
+
+[Unit]
+Description=WebSDR server (ic7760iq hub -> browser)
+Documentation=file:///usr/local/share/doc/ic7760iq/websdr-buildplan.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=websdr
+Group=websdr
+
+ExecStart=/usr/local/bin/websdr-server \
+	-H cpc-cp-uyuni-001.cpc.hosting.local \
+	-T /etc/websdr/hub.token \
+	-p 8765 \
+	-M usb
+
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. This is a network-facing daemon parsing untrusted WebSocket
+# input from a small trusted user base (VPN/VLAN-restricted, see the nginx
+# config's optional allow/deny block) -- worth the standard systemd
+# sandboxing even though the blast radius of a bug here is limited to
+# audio/waterfall data, not the rig itself (that's IC-7760 -> ic7760net ->
+# hub, a separate producer this service only ever reads from).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# /etc/websdr needed read-only for the token file; nothing else written
+# anywhere -- no ReadWritePaths needed.
+ReadOnlyPaths=/etc/websdr
+
+[Install]
+WantedBy=multi-user.target
