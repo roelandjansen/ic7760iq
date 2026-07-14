@@ -10,10 +10,12 @@
 // WebSocket at its own cadence, tracking `generation` to avoid resending an
 // unchanged snapshot.
 //
-// TODO (loose part, not yet filled in): waterfall_thread() body -- pull a
-// block from the iqbus, run an FFT (radix-2, same shape as tools/iqcheck.c's
-// existing FFT), magnitude -> dB, scale into bins[] as uint8. The struct and
-// thread lifecycle are fixed now; only the FFT + scaling math is missing.
+// Radix-2 FFT (same shape as tools/iqcheck.c's), Hann-windowed, magnitude
+// converted to dB relative to int16 full scale and clamped/scaled into
+// WATERFALL_DB_FLOOR..WATERFALL_DB_CEIL -> 0..255. Bins are fftshifted so
+// bins[] reads low-to-high frequency left to right (bin 0 = most negative
+// offset from the hub's center_freq, bin N-1 = most positive, DC/center at
+// N/2) -- matches app.js's direct index-to-pixel mapping.
 
 #ifndef WEBSDR_WATERFALL_H
 #define WEBSDR_WATERFALL_H
@@ -31,9 +33,21 @@
 #define WATERFALL_FFT_SIZE 2048
 #define WATERFALL_N_BINS   WATERFALL_FFT_SIZE
 
+//
+// Display dynamic range. Calibrated empirically against the real compiled
+// FFT+windowing (see websdr/test/waterfall_check.c), not guessed: a
+// full-scale int16 tone landing exactly on a bin center measures -6.025 dB
+// after the Hann window -- that's the textbook Hann coherent-gain loss
+// (0.5 linear = -6.02 dB), not a coincidence, and confirms the window/FFT/
+// normalization chain is doing what it should before picking a ceiling.
+//
+
+#define WATERFALL_DB_FLOOR -90.0
+#define WATERFALL_DB_CEIL   -6.0
+
 struct waterfall_state {
 	pthread_mutex_t lock;
-	uint8_t         bins[WATERFALL_N_BINS];	// dB-mapped 0..255, bin 0 = band edge
+	uint8_t         bins[WATERFALL_N_BINS];	// scaled 0 (floor) .. 255 (ceiling)
 	uint32_t        n_bins;
 	uint64_t        generation;			// bumped on every recompute
 };
@@ -47,6 +61,15 @@ void waterfall_init(struct waterfall_state *w);
 //
 
 uint64_t waterfall_snapshot(struct waterfall_state *w, uint8_t *dst, uint32_t cap);
+
+//
+// Windows, FFTs, and dB-scales one WATERFALL_FFT_SIZE block of interleaved
+// int16 I/Q into out_bins (WATERFALL_N_BINS uint8, already fftshifted).
+// Exposed separately from waterfall_thread() so it's testable without a
+// running iqbus/thread -- see waterfall_check.c.
+//
+
+void waterfall_compute_snapshot(const int16_t *block, uint8_t *out_bins);
 
 //
 // Background recompute thread. arg is a struct waterfall_thread_args*.

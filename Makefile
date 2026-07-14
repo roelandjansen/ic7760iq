@@ -128,6 +128,7 @@ DIST_FILES = \
 	websdr/test/halfband_check.c \
 	websdr/test/ssb_check.c \
 	websdr/test/agc_meter_check.c \
+	websdr/test/waterfall_check.c \
 	websdr/nginx/websdr.conf
 
 all: $(PKG) $(HUB) $(WEBSDR) tools/ftprobe tools/iqcheck tools/iqnet $(SOAPY_ALL)

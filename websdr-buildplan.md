@@ -8,11 +8,11 @@ Status: **Scaffold complete and building clean (`-Wall -Wextra`, zero
 warnings). Plumbing (hub subscribe, broadcast IQ bus, WS handshake/framing,
 control parsing, client lifecycle, Makefile integration, browser client,
 nginx vhost) is real and runnable end to end. Halfband decimator, per-mode
-demod (AM/FM/USB/LSB/CW/CW-R), AGC, and meter are all real and numerically
-verified -- see "Loose parts" §1-4. Remaining: waterfall FFT (currently a
-flat placeholder) and a proper anti-aliased resampler (currently a crude
-integer stride pick). Audio is correctly demodulated, level-controlled, and
-metered end to end; only the waterfall display and resample quality remain.**
+demod (AM/FM/USB/LSB/CW/CW-R), AGC, meter, and the waterfall FFT are all
+real and numerically verified -- see "Loose parts" §1-5. Everything that
+was a placeholder is now real DSP; the one remaining loose part (a proper
+anti-aliased resampler) is a quality improvement on something already
+functional, not something that doesn't work yet.**
 
 ---
 
@@ -26,11 +26,12 @@ websdr/
              dsp_nco.c dsp_filter.c demod.c agc.c meter.c waterfall.c
   web/       index.html app.js pcm-worklet.js style.css
   nginx/     websdr.conf
-  test/      halfband_check.c, ssb_check.c, agc_meter_check.c  (throwaway
-                                 numeric checks, not in the Makefile -- same
-                                 spirit as tools/iqcheck.c; build ad hoc: cc
-                                 -Iwebsdr/include -o websdr/test/NAME
-                                 websdr/test/NAME.c websdr/src/*.c -lm)
+  test/      halfband_check.c, ssb_check.c, agc_meter_check.c,
+             waterfall_check.c  (throwaway numeric checks, not in the
+                                 Makefile -- same spirit as tools/iqcheck.c;
+                                 build ad hoc: cc -Iwebsdr/include -o
+                                 websdr/test/NAME websdr/test/NAME.c
+                                 websdr/src/*.c -lm -lpthread)
 ```
 
 Built via the top-level Makefile (`make websdr-server`, folded into the
@@ -143,10 +144,25 @@ DSP, in rough priority order for making the audio actually correct:
    sine measures -3.014 dBFS (textbook value for RMS of a unit sine is
    -3.01 dBFS), a -20 dBFS-peak sine measures -23.014 dBFS (-20 - 3.01,
    as expected) — both essentially exact.
-6. **Waterfall FFT** (waterfall.c) — `waterfall_thread()` currently
-   publishes an all-floor snapshot every interval. Needs a windowed
-   radix-2 FFT over the pulled block (same shape as the existing
-   `tools/iqcheck.c` FFT), magnitude -> dB, scaled into `bins[]`.
+6. ~~**Waterfall FFT**~~ **DONE (20260713).** Same iterative radix-2
+   Cooley-Tukey shape as `tools/iqcheck.c`'s (algorithm intentionally
+   identical, not shared via a header since iqcheck.c is a standalone tool
+   with its own build), Hann-windowed, magnitude → dB relative to int16
+   full scale, clamped to `WATERFALL_DB_FLOOR`/`_CEIL` and scaled to
+   0..255, fftshifted so `bins[]` reads low-to-high frequency left to
+   right with DC/center at the midpoint — matches `app.js`'s direct
+   index-to-pixel mapping.
+   Verified with `websdr/test/waterfall_check.c` against the real compiled
+   FFT+scaling (exposed as `waterfall_compute_snapshot()`, separate from
+   the thread loop specifically so it's testable without a running
+   iqbus): a full-scale tone landing exactly on a bin center measures
+   -6.025 dB — the textbook Hann coherent-gain loss (0.5 linear = -6.02
+   dB), confirming the window/FFT/normalization chain before a ceiling
+   was even chosen, not guessed and then hoped-correct. Bin mapping
+   checked in both directions: a tone at +200 bins from center peaks at
+   exactly bin `center+200`, a tone at -300 bins peaks at exactly
+   `center-300`. Near-silent input reads a mean of 0/255, confirming the
+   floor clamp holds rather than displaying noise as signal.
 
 Non-DSP loose ends:
 
@@ -185,10 +201,11 @@ Non-DSP loose ends:
 
 ## 5. Next step
 
-Fill in loose part (6) — waterfall FFT — since it's the only remaining
-piece that's still a pure placeholder (flat floor) rather than a real,
-verified implementation; the resampler (3) is a quality improvement on
-something already functional, waterfall is currently non-functional.
+Fill in loose part (3) — the resampler. It's the last one left, and unlike
+the others it's a quality upgrade rather than a "doesn't work at all yet"
+fix: audio is already correctly demodulated, level-controlled, metered, and
+now visualized, just with an unfiltered integer-stride decimate sitting in
+the middle of the chain aliasing whatever's above the new Nyquist back down.
 
 ## 6. Housekeeping (20260713)
 
