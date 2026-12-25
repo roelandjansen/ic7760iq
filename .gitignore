@@ -6,3 +6,7 @@
 core
 core.*
 *.tar.gz
+/hub
+/websdr-server
+/tools/iqnet
+*.so

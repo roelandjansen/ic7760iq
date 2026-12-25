@@ -29,7 +29,9 @@
 #define IQ_REQ_LEN	0x00010000	// 64 KB per I/Q request
 #define CIV_REQ_LEN	0x00000040
 #define FT_CMD_READ	1
-#define REQ_POOL	32
+#define REQ_POOL	(2 * MAX_XFERS)	// one per I/Q transfer, and room to spare
+#define DRAIN_LOOPS	100		// of 20 ms, waiting for cancelled transfers
+#define CIV_PAYLOAD_MAX	27		// cmd[32] less FE FE to from ... FD
 #define MAX_XFERS	64
 
 enum civ_state { CIV_IDLE, CIV_PENDING, CIV_DONE };
@@ -43,11 +45,14 @@ struct ftdev {
 	uint8_t                *bufs[MAX_XFERS];
 	int                     xfer_count;
 	int                     xfer_size;
+	int                     iq_live;	// submitted, not completed for good
 
 	// async 0x01 request pool
 	struct libusb_transfer *reqx[REQ_POOL];
 	struct ft60x_ctrlreq    reqbuf[REQ_POOL];
 	int                     reqnext;
+	uint8_t                 req_busy[REQ_POOL];	// submitted, req_cb not run yet
+	int                     req_live;	// how many of them
 	uint32_t                idx;		// ft60x request sequence
 
 	struct ring            *out;		// consumer ring (I/Q sink)
@@ -70,6 +75,7 @@ struct ftdev {
 	int             civ_plen;
 	uint8_t         civ_resp[64];
 	int             civ_resp_len;
+	int             thread_exited;	// under civ_lock: nobody serves requests
 };
 
 //
@@ -91,6 +97,14 @@ int ftdev_get_config(struct ftdev *d, struct ft60x_config *cfg)
 static void LIBUSB_CALL req_cb(struct libusb_transfer *x)
 {
 	struct ftdev *d = x->user_data;
+
+	for (int i = 0; i < REQ_POOL; i++) {
+		if (d->reqx[i] == x) {
+			d->req_busy[i] = 0;
+			d->req_live--;
+			break;
+		}
+	}
 	if (x->status != LIBUSB_TRANSFER_COMPLETED &&
 	    x->status != LIBUSB_TRANSFER_CANCELLED)
 		atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
@@ -98,10 +112,22 @@ static void LIBUSB_CALL req_cb(struct libusb_transfer *x)
 
 static int post_request(struct ftdev *d, uint8_t pipe, uint32_t len)
 {
-	int slot = d->reqnext;
+	int slot = -1;
+
+	// A slot still in flight belongs to libusb: neither its transfer nor its
+	// buffer may be touched until req_cb has run. Take the next free one.
+	for (int i = 0; i < REQ_POOL; i++) {
+		int s = (d->reqnext + i) % REQ_POOL;
+		if (!d->req_busy[s]) { slot = s; break; }
+	}
+	if (slot < 0) {
+		atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
+		return LIBUSB_ERROR_BUSY;
+	}
+
 	struct libusb_transfer *x = d->reqx[slot];
 	struct ft60x_ctrlreq *r = &d->reqbuf[slot];
-	d->reqnext = (d->reqnext + 1) % REQ_POOL;
+	d->reqnext = (slot + 1) % REQ_POOL;
 
 	memset(r, 0, sizeof(*r));
 	r->idx = ++d->idx;
@@ -111,11 +137,19 @@ static int post_request(struct ftdev *d, uint8_t pipe, uint32_t len)
 
 	libusb_fill_bulk_transfer(x, d->h, EP_REQ_OUT, (unsigned char *)r,
 		sizeof(*r), req_cb, d, REQ_TIMEOUT_MS);
-	return libusb_submit_transfer(x);
+	int rc = libusb_submit_transfer(x);
+	if (rc == 0) {
+		d->req_busy[slot] = 1;
+		d->req_live++;
+	} else {
+		atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
+	}
+	return rc;
 }
 
 //
-// I/Q completion: push payload, resubmit, re-request.
+// I/Q completion: push payload, resubmit, re-request. iq_live counts the
+// transfers libusb still owns; it drops when one is not resubmitted.
 //
 
 static void LIBUSB_CALL iq_cb(struct libusb_transfer *x)
@@ -130,6 +164,7 @@ static void LIBUSB_CALL iq_cb(struct libusb_transfer *x)
 		}
 	} else if (x->status == LIBUSB_TRANSFER_NO_DEVICE) {
 		atomic_store_explicit(&d->device_gone, 1, memory_order_relaxed);
+		d->iq_live--;
 		return;	// do not resubmit
 	} else if (x->status != LIBUSB_TRANSFER_CANCELLED) {
 		atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
@@ -138,11 +173,13 @@ static void LIBUSB_CALL iq_cb(struct libusb_transfer *x)
 	}
 
 	if (!atomic_load_explicit(&d->stop, memory_order_relaxed)) {
-		if (libusb_submit_transfer(x) == 0)
+		if (libusb_submit_transfer(x) == 0) {
 			post_request(d, EP_IQ_IN, IQ_REQ_LEN);
-		else
-			atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
+			return;
+		}
+		atomic_fetch_add_explicit(&d->errors, 1, memory_order_relaxed);
 	}
+	d->iq_live--;
 }
 
 //
@@ -220,49 +257,74 @@ static void *event_thread(void *arg)
 		if (d->civ_state == CIV_PENDING) {
 			civ_run_locked(d);
 			d->civ_state = CIV_DONE;
-			pthread_cond_signal(&d->civ_cv);
+			pthread_cond_broadcast(&d->civ_cv);
 		}
 		pthread_mutex_unlock(&d->civ_lock);
 
 		if (atomic_load_explicit(&d->device_gone, memory_order_relaxed))
 			break;
 	}
+
+	// Nobody serves CI-V requests from here on: release waiting callers.
+	pthread_mutex_lock(&d->civ_lock);
+	d->thread_exited = 1;
+	pthread_cond_broadcast(&d->civ_cv);
+	pthread_mutex_unlock(&d->civ_lock);
 	return NULL;
 }
 
 //
 // Public CI-V: enqueue and wait. Before the engine starts (no thread), runs
-// inline.
+// inline. One request at a time: a second caller waits for its turn. Fails with
+// LIBUSB_ERROR_NO_DEVICE when the event thread has ended (device gone, stop).
 //
+
+static void civ_copy_resp(const struct ftdev *d, uint8_t *resp, int *resp_len)
+{
+	if (resp && resp_len) {
+		memcpy(resp, d->civ_resp, d->civ_resp_len);
+		*resp_len = d->civ_resp_len;
+	}
+}
 
 int ftdev_civ(struct ftdev *d, const uint8_t *payload, int plen,
 	uint8_t *resp, int *resp_len)
 {
+	int rc = 0;
+
+	if (plen < 0 || plen > CIV_PAYLOAD_MAX)
+		return LIBUSB_ERROR_INVALID_PARAM;
+	if (resp_len) *resp_len = 0;
+
+	pthread_mutex_lock(&d->civ_lock);
 	if (!d->running) {
 		// inline path (used during open/activation before the thread runs)
-		pthread_mutex_lock(&d->civ_lock);
 		d->civ_payload = payload; d->civ_plen = plen;
 		civ_run_locked(d);
-		if (resp && resp_len) {
-			int n = d->civ_resp_len;
-			memcpy(resp, d->civ_resp, n); *resp_len = n;
-		}
+		civ_copy_resp(d, resp, resp_len);
 		pthread_mutex_unlock(&d->civ_lock);
 		return 0;
 	}
 
-	pthread_mutex_lock(&d->civ_lock);
+	while (d->civ_state != CIV_IDLE && !d->thread_exited)
+		pthread_cond_wait(&d->civ_cv, &d->civ_lock);
+	if (d->thread_exited) {
+		pthread_mutex_unlock(&d->civ_lock);
+		return LIBUSB_ERROR_NO_DEVICE;
+	}
+
 	d->civ_payload = payload; d->civ_plen = plen;
 	d->civ_state = CIV_PENDING;
-	while (d->civ_state != CIV_DONE)
+	while (d->civ_state != CIV_DONE && !d->thread_exited)
 		pthread_cond_wait(&d->civ_cv, &d->civ_lock);
+	if (d->civ_state == CIV_DONE)
+		civ_copy_resp(d, resp, resp_len);
+	else
+		rc = LIBUSB_ERROR_NO_DEVICE;
 	d->civ_state = CIV_IDLE;
-	if (resp && resp_len) {
-		int n = d->civ_resp_len;
-		memcpy(resp, d->civ_resp, n); *resp_len = n;
-	}
+	pthread_cond_broadcast(&d->civ_cv);	// the next caller's turn
 	pthread_mutex_unlock(&d->civ_lock);
-	return 0;
+	return rc;
 }
 
 //
@@ -322,32 +384,74 @@ fail:
 // Start / stop engine
 //
 
+// Run the event loop until libusb owns none of our transfers (bounded). Only
+// with the event thread gone. Nonzero when some are still in flight.
+static int drain_transfers(struct ftdev *d)
+{
+	for (int i = 0; i < DRAIN_LOOPS && (d->iq_live > 0 || d->req_live > 0); i++) {
+		struct timeval tv = { 0, 20000 };
+		libusb_handle_events_timeout(d->ctx, &tv);
+	}
+	return d->iq_live > 0 || d->req_live > 0;
+}
+
+// Cancel, drain and free the I/Q transfers. Any still in flight after the drain
+// are leaked on purpose: libusb may yet write to them.
+static void iq_teardown(struct ftdev *d)
+{
+	atomic_store_explicit(&d->stop, 1, memory_order_relaxed);
+	for (int i = 0; i < d->xfer_count; i++)
+		if (d->xfers[i]) libusb_cancel_transfer(d->xfers[i]);
+	drain_transfers(d);
+
+	const int leak = d->iq_live > 0;
+	if (leak)
+		fprintf(stderr, "ftdev: %d I/Q transfers did not finish\n", d->iq_live);
+	for (int i = 0; i < d->xfer_count; i++) {
+		if (!leak) {
+			if (d->xfers[i]) libusb_free_transfer(d->xfers[i]);
+			free(d->bufs[i]);
+		}
+		d->xfers[i] = NULL;
+		d->bufs[i] = NULL;
+	}
+}
+
 int ftdev_start(struct ftdev *d, struct ring *out, int xfer_count, int xfer_size)
 {
+	int rc = 0;
+
 	if (xfer_count < 1 || xfer_count > MAX_XFERS) xfer_count = 8;
 	if (xfer_size <= 0) xfer_size = IQ_REQ_LEN;
 	d->out = out;
 	d->xfer_count = xfer_count;
 	d->xfer_size = xfer_size;
+	d->thread_exited = 0;
 	atomic_store_explicit(&d->stop, 0, memory_order_relaxed);
 
 	for (int i = 0; i < xfer_count; i++) {
 		d->bufs[i] = malloc(xfer_size);
 		d->xfers[i] = libusb_alloc_transfer(0);
-		if (!d->bufs[i] || !d->xfers[i]) return LIBUSB_ERROR_NO_MEM;
+		if (!d->bufs[i] || !d->xfers[i]) { rc = LIBUSB_ERROR_NO_MEM; goto fail; }
 		libusb_fill_bulk_transfer(d->xfers[i], d->h, EP_IQ_IN,
 			d->bufs[i], xfer_size, iq_cb, d, 0);
-		int rc = libusb_submit_transfer(d->xfers[i]);
-		if (rc != 0) return rc;
+		rc = libusb_submit_transfer(d->xfers[i]);
+		if (rc != 0) goto fail;
+		d->iq_live++;
 		post_request(d, EP_IQ_IN, IQ_REQ_LEN);
 	}
 
 	d->running = 1;
 	if (pthread_create(&d->thread, NULL, event_thread, d) != 0) {
 		d->running = 0;
-		return LIBUSB_ERROR_OTHER;
+		rc = LIBUSB_ERROR_OTHER;
+		goto fail;
 	}
 	return 0;
+
+fail:
+	iq_teardown(d);	// those submitted already are in flight
+	return rc;
 }
 
 void ftdev_stop(struct ftdev *d)
@@ -356,17 +460,7 @@ void ftdev_stop(struct ftdev *d)
 	atomic_store_explicit(&d->stop, 1, memory_order_relaxed);
 	pthread_join(d->thread, NULL);
 	d->running = 0;
-
-	for (int i = 0; i < d->xfer_count; i++)
-		if (d->xfers[i]) libusb_cancel_transfer(d->xfers[i]);
-	for (int drain = 0; drain < 20; drain++) {
-		struct timeval tv = { 0, 20000 };
-		libusb_handle_events_timeout(d->ctx, &tv);
-	}
-	for (int i = 0; i < d->xfer_count; i++) {
-		if (d->xfers[i]) { libusb_free_transfer(d->xfers[i]); d->xfers[i] = NULL; }
-		free(d->bufs[i]); d->bufs[i] = NULL;
-	}
+	iq_teardown(d);
 }
 
 void ftdev_close(struct ftdev *d)
@@ -374,7 +468,12 @@ void ftdev_close(struct ftdev *d)
 	if (!d) return;
 	ftdev_stop(d);
 	for (int i = 0; i < REQ_POOL; i++)
-		if (d->reqx[i]) { libusb_free_transfer(d->reqx[i]); d->reqx[i] = NULL; }
+		if (d->req_busy[i]) libusb_cancel_transfer(d->reqx[i]);
+	drain_transfers(d);
+	for (int i = 0; i < REQ_POOL; i++) {
+		if (d->reqx[i] && !d->req_busy[i]) libusb_free_transfer(d->reqx[i]);
+		d->reqx[i] = NULL;
+	}
 	libusb_release_interface(d->h, IFACE_IQ);
 	libusb_release_interface(d->h, IFACE_MGMT);
 	libusb_close(d->h);
