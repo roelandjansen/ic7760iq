@@ -286,6 +286,8 @@ static void sink_handle_control(struct sink *sk, const uint8_t *buf, size_t len,
 		break;
 
 	case CTL_TYPE_UNSUBSCRIBE:
+		if (hdr.token != sk->token)
+			return;	// a forged sender address must not end someone's stream
 		subs_remove(&sk->subs, from);
 		break;
 
@@ -298,12 +300,15 @@ static void sink_handle_control(struct sink *sk, const uint8_t *buf, size_t len,
 // Drain the control socket: handle every pending datagram without blocking.
 //
 
+#define CTL_PER_PASS	64	// control datagrams handled per drain pass
+
 static void sink_service_control(struct sink *sk)
 {
 	if (sk->mode != SINK_LISTEN)
 		return;
 
-	for (;;) {
+	// Bounded: a flood on the port must not keep the loop from the I/Q ring.
+	for (int i = 0; i < CTL_PER_PASS; i++) {
 		uint8_t pkt[600]; // control packets are tiny; cap well above ctl_hdr
 		struct sockaddr_in from;
 		socklen_t fl = sizeof(from);
@@ -502,7 +507,13 @@ int main(int argc, char **argv)
 		case 't': token_str = optarg; break;
 		case 'n': run_secs = atoi(optarg); break;
 		case 'x': xfers = atoi(optarg); break;
-		case 'r': ring_cap = (size_t)1 << atoi(optarg); break;
+		case 'r':
+			ring_cap = ring_cap_parse(optarg);
+			if (ring_cap == 0) {
+				fprintf(stderr, "-r: %d..%d\n", RING_POW2_MIN, RING_POW2_MAX);
+				return 2;
+			}
+			break;
 		default: usage(argv[0]); return 2;
 		}
 	}

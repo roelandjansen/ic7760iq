@@ -103,7 +103,10 @@ uint32_t iq_seq_gap(uint32_t prev, uint32_t curr, int have_prev)
 	// Unsigned wrap-safe: (curr - prev - 1) is the count of missing
 	// datagrams between them. In order => curr == prev+1 => 0.
 	//
-	return curr - prev - 1u;
+	// A late or repeated datagram gives a "gap" of nearly 2^32: not a loss.
+	//
+	uint32_t gap = curr - prev - 1u;
+	return gap > UINT32_MAX / 2 ? 0 : gap;
 }
 
 //

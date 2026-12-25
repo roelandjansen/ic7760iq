@@ -214,11 +214,19 @@ int main(int argc, char **argv)
 			}
 		}
 
-		ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
+		struct sockaddr_in from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(fd, pkt, sizeof(pkt), 0,
+		                     (struct sockaddr *)&from, &fl);
 		if (n < 0) {
 			if (g_stop) break;
 			continue; // timeout (subscribe mode) or interrupted: loop on
 		}
+
+		// Subscribe mode: the hub only, not whoever else finds the port.
+		if (sub_hub && (from.sin_addr.s_addr != hub_addr.sin_addr.s_addr ||
+		                from.sin_port != hub_addr.sin_port))
+			continue;
 
 		// Route control vs I/Q by magic, mirroring the hub's shared-port demux.
 		if (ctl_is_control(pkt, (size_t)n)) {

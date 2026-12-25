@@ -77,6 +77,7 @@ static void *rx_thread(void *arg)
 
 	send_ctl(c, CTL_TYPE_SUBSCRIBE);
 	double last_ka = now_s();
+	int foreign_said = 0;
 
 	while (!c->stop) {
 		double t = now_s();
@@ -85,9 +86,26 @@ static void *rx_thread(void *arg)
 			last_ka = t;
 		}
 
-		ssize_t n = recv(c->fd, pkt, sizeof(pkt), 0);
+		struct sockaddr_in from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(c->fd, pkt, sizeof(pkt), 0,
+		                     (struct sockaddr *)&from, &fl);
 		if (n < 0)
 			continue; // recv timeout (set below) or interrupt: loop, keepalive
+
+		// Only the hub feeds this stream: anyone who can reach the port could
+		// put samples in otherwise.
+		if (from.sin_addr.s_addr != c->hub.sin_addr.s_addr ||
+		    from.sin_port != c->hub.sin_port) {
+			if (!foreign_said) {
+				char ip[INET_ADDRSTRLEN] = "?";
+				inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+				fprintf(stderr, "rxclient: ignoring datagrams from %s:%u, not the hub\n",
+					ip, (unsigned)ntohs(from.sin_port));
+				foreign_said = 1;
+			}
+			continue;
+		}
 
 		if (ctl_is_control(pkt, (size_t)n)) {
 			ctl_hdr h;
