@@ -62,7 +62,13 @@ int main(int argc, char **argv)
 		case 'd': dump_path = optarg; break;
 		case 'n': run_secs = atoi(optarg); break;
 		case 'x': xfers = atoi(optarg); break;
-		case 'r': ring_cap = (size_t)1 << atoi(optarg); break;
+		case 'r':
+			ring_cap = ring_cap_parse(optarg);
+			if (ring_cap == 0) {
+				fprintf(stderr, "-r: %d..%d\n", RING_POW2_MIN, RING_POW2_MAX);
+				return 2;
+			}
+			break;
 		default: usage(argv[0]); return 2;
 		}
 	}
@@ -106,6 +112,10 @@ int main(int argc, char **argv)
 	}
 
 	uint8_t *chunk = malloc(1 << 20);	// 1 MiB drain buffer
+	if (!chunk) {
+		fprintf(stderr, "out of memory\n");
+		g_stop = 1;	// the regular way out: radio and device closed
+	}
 	double t0 = now_s(), tmark = t0;
 	uint64_t bmark = 0;
 
@@ -143,7 +153,7 @@ int main(int argc, char **argv)
 	fprintf(stderr, "\n");
 
 	// Drain whatever remains if dumping.
-	if (sink) {
+	if (sink && chunk) {
 		size_t got;
 		while ((got = ring_read(&ring, chunk, 1 << 20)) > 0)
 			fwrite(chunk, 1, got, sink);

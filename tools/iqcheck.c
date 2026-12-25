@@ -73,7 +73,7 @@ int main(int argc, char **argv)
 	}
 	int n = (argc > 2) ? atoi(argv[2]) : 65536;
 	double search_khz = (argc > 3) ? atof(argv[3]) : 0.0;	// 0 = whole span
-	if (n & (n - 1)) { fprintf(stderr, "fft_size must be power of 2\n"); return 2; }
+	if (n < 2 || (n & (n - 1))) { fprintf(stderr, "fft_size must be power of 2, 2 or more\n"); return 2; }
 
 	FILE *f = fopen(argv[1], "rb");
 	if (!f) { perror("fopen"); return 1; }
