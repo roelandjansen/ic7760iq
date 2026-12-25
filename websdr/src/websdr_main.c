@@ -35,7 +35,9 @@
 #include <pthread.h>
 #include <errno.h>
 
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -192,6 +194,11 @@ static void *feeder_thread(void *arg)
 {
 	struct feeder_args *a = arg;
 	int16_t *buf = malloc(FEEDER_BUF_SAMPLES * 2 * sizeof(int16_t));
+	if (!buf) {
+		fprintf(stderr, "websdr-server: out of memory\n");
+		*a->stop = 1;	// nothing to serve without the feeder
+		return NULL;
+	}
 
 	while (!*a->stop) {
 		size_t avail_bytes = rxclient_used(a->rx);
@@ -219,6 +226,9 @@ static void *feeder_thread(void *arg)
 // Accept loop
 //
 
+#define ACCEPT_POLL_MS		500
+#define CLIENT_IO_TIMEOUT_S	5
+
 int main(int argc, char **argv)
 {
 	struct opts o;
@@ -227,6 +237,7 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
+	signal(SIGPIPE, SIG_IGN);	// a client gone is an error from send(), not the end
 
 	struct rxclient *rx = rxclient_new(o.hub_host, o.hub_port, o.token, RXCLIENT_RING_POW2);
 	if (!rx) {
@@ -254,7 +265,10 @@ int main(int argc, char **argv)
 
 	struct feeder_args fargs = { .rx = rx, .bus = &bus, .stop = &g_stop };
 	pthread_t feeder_tid;
-	pthread_create(&feeder_tid, NULL, feeder_thread, &fargs);
+	if (pthread_create(&feeder_tid, NULL, feeder_thread, &fargs) != 0) {
+		fprintf(stderr, "feeder thread failed\n");
+		return 1;
+	}
 
 	// Wait for the feeder to land the first frame before starting the
 	// waterfall thread and accepting clients, so both see real sample_rate.
@@ -267,7 +281,10 @@ int main(int argc, char **argv)
 		.bus = &bus, .wf = &wf, .stop = &g_stop, .interval_ms = 200,
 	};
 	pthread_t wf_tid;
-	pthread_create(&wf_tid, NULL, waterfall_thread, &wfargs);
+	if (pthread_create(&wf_tid, NULL, waterfall_thread, &wfargs) != 0) {
+		fprintf(stderr, "waterfall thread failed\n");
+		return 1;
+	}
 
 	int lfd = socket(AF_INET, SOCK_STREAM, 0);
 	if (lfd < 0) { perror("socket"); return 1; }
@@ -291,6 +308,20 @@ int main(int argc, char **argv)
 	int client_active[WS_MAX_CLIENTS] = { 0 };
 
 	while (!g_stop) {
+		// A finished thread leaves stop=1: join it, close its socket, free the slot
+		for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+			if (client_active[i] && clients[i].stop) {
+				ws_client_stop(&clients[i]);
+				client_active[i] = 0;
+				fprintf(stderr, "websdr-server: client gone, slot %d\n", i);
+			}
+		}
+
+		// Bounded wait: accept() alone may sleep through a signal another thread took
+		struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+		if (poll(&pfd, 1, ACCEPT_POLL_MS) <= 0)
+			continue;
+
 		struct sockaddr_in peer;
 		socklen_t peerlen = sizeof(peer);
 		int cfd = accept(lfd, (struct sockaddr *)&peer, &peerlen);
@@ -303,13 +334,6 @@ int main(int argc, char **argv)
 		int slot = -1;
 		for (int i = 0; i < WS_MAX_CLIENTS; i++) {
 			if (!client_active[i]) { slot = i; break; }
-			// opportunistically reap: a finished thread leaves stop=1
-			if (clients[i].stop) {
-				ws_client_stop(&clients[i]);
-				client_active[i] = 0;
-				slot = i;
-				break;
-			}
 		}
 
 		if (slot < 0) {
@@ -319,10 +343,10 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		if (ws_handshake(cfd) != 0) {
-			close(cfd);
-			continue;
-		}
+		// Bounded reads and writes: a stalled client ends its own thread
+		struct timeval tv = { CLIENT_IO_TIMEOUT_S, 0 };
+		setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 		setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
 		if (ws_client_start(&clients[slot], cfd, slot, &bus, &wf,
@@ -331,8 +355,11 @@ int main(int argc, char **argv)
 			continue;
 		}
 		client_active[slot] = 1;
+		int active = 0;
+		for (int i = 0; i < WS_MAX_CLIENTS; i++)
+			active += client_active[i];
 		fprintf(stderr, "websdr-server: client connected, slot %d (%d/%d active)\n",
-			slot, slot + 1, WS_MAX_CLIENTS);
+			slot, active, WS_MAX_CLIENTS);
 	}
 
 	for (int i = 0; i < WS_MAX_CLIENTS; i++)

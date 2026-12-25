@@ -5,10 +5,13 @@
 // SHA1 and base64 below are self-contained (no OpenSSL dependency) --
 // the handshake is the only place this daemon needs either.
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 
@@ -153,7 +156,9 @@ static int write_full(int fd, const void *buf, size_t n)
 	const uint8_t *p = buf;
 	size_t sent = 0;
 	while (sent < n) {
-		ssize_t w = send(fd, p + sent, n - sent, 0);
+		// MSG_NOSIGNAL: a browser gone mid-frame must not raise SIGPIPE, whose
+		// default action ends the whole server.
+		ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
 		if (w <= 0) return -1;
 		sent += (size_t)w;
 	}
@@ -164,13 +169,25 @@ static int write_full(int fd, const void *buf, size_t n)
 // Handshake
 //
 
+#define HANDSHAKE_MAX_S	10
+
+static time_t mono_s(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec;
+}
+
 int ws_handshake(int fd)
 {
 	char req[4096];
 	size_t len = 0;
+	const time_t start = mono_s();
 
-	// Read until the blank line terminating the HTTP request headers.
+	// Read until the blank line terminating the HTTP request headers. The socket's
+	// receive timeout bounds each read, HANDSHAKE_MAX_S all of them.
 	while (len < sizeof(req) - 1) {
+		if (mono_s() - start > HANDSHAKE_MAX_S) return -1;
 		ssize_t r = recv(fd, req + len, 1, 0);
 		if (r <= 0) return -1;
 		len += (size_t)r;
@@ -251,53 +268,52 @@ int ws_send(int fd, int opcode, const void *data, size_t len)
 
 ssize_t ws_recv(int fd, void *buf, size_t cap, int *opcode)
 {
-	for (;;) {
-		uint8_t hdr[2];
-		if (read_full(fd, hdr, 2) != 0) return -1;
+	uint8_t hdr[2];
+	if (read_full(fd, hdr, 2) != 0) return -1;
 
-		int fin  = (hdr[0] & 0x80) != 0;
-		int op   = hdr[0] & 0x0F;
-		int mask = (hdr[1] & 0x80) != 0;
-		uint64_t plen = hdr[1] & 0x7F;
+	int fin  = (hdr[0] & 0x80) != 0;
+	int op   = hdr[0] & 0x0F;
+	int mask = (hdr[1] & 0x80) != 0;
+	uint64_t plen = hdr[1] & 0x7F;
 
-		if (!fin || op == WS_OP_CONT) return -1;	// no fragmentation support (see ws.h)
-		if (!mask) return -1;				// client frames MUST be masked
+	if (!fin || op == WS_OP_CONT) return -1;	// no fragmentation support (see ws.h)
+	if (!mask) return -1;				// client frames MUST be masked
 
-		if (plen == 126) {
-			uint8_t ext[2];
-			if (read_full(fd, ext, 2) != 0) return -1;
-			plen = ((uint64_t)ext[0] << 8) | ext[1];
-		} else if (plen == 127) {
-			uint8_t ext[8];
-			if (read_full(fd, ext, 8) != 0) return -1;
-			plen = 0;
-			for (int i = 0; i < 8; i++)
-				plen = (plen << 8) | ext[i];
-		}
-
-		if (plen > WS_MAX_CLIENT_FRAME || plen > cap) return -1;
-
-		uint8_t maskkey[4];
-		if (read_full(fd, maskkey, 4) != 0) return -1;
-
-		if (plen > 0 && read_full(fd, buf, (size_t)plen) != 0) return -1;
-		uint8_t *b = buf;
-		for (uint64_t i = 0; i < plen; i++)
-			b[i] ^= maskkey[i % 4];
-
-		if (op == WS_OP_PING) {
-			ws_send(fd, WS_OP_PONG, buf, (size_t)plen);
-			continue;	// not a data frame, keep waiting
-		}
-		if (op == WS_OP_PONG) {
-			continue;	// unsolicited pong, ignore
-		}
-		if (op == WS_OP_CLOSE) {
-			ws_send(fd, WS_OP_CLOSE, buf, (size_t)plen);
-			return 0;
-		}
-
-		*opcode = op;
-		return (ssize_t)plen;
+	if (plen == 126) {
+		uint8_t ext[2];
+		if (read_full(fd, ext, 2) != 0) return -1;
+		plen = ((uint64_t)ext[0] << 8) | ext[1];
+	} else if (plen == 127) {
+		uint8_t ext[8];
+		if (read_full(fd, ext, 8) != 0) return -1;
+		plen = 0;
+		for (int i = 0; i < 8; i++)
+			plen = (plen << 8) | ext[i];
 	}
+
+	if (plen > WS_MAX_CLIENT_FRAME || plen > cap) return -1;
+
+	uint8_t maskkey[4];
+	if (read_full(fd, maskkey, 4) != 0) return -1;
+
+	if (plen > 0 && read_full(fd, buf, (size_t)plen) != 0) return -1;
+	uint8_t *b = buf;
+	for (uint64_t i = 0; i < plen; i++)
+		b[i] ^= maskkey[i % 4];
+
+	// Not a data frame. Back to the caller, not on to the next frame: that read
+	// would block, and with it the audio of this client.
+	if (op == WS_OP_PING) {
+		if (ws_send(fd, WS_OP_PONG, buf, (size_t)plen) != 0) return -1;
+		return WS_RECV_CONTROL;
+	}
+	if (op == WS_OP_PONG)
+		return WS_RECV_CONTROL;	// unsolicited pong, ignore
+	if (op == WS_OP_CLOSE) {
+		ws_send(fd, WS_OP_CLOSE, buf, (size_t)plen);
+		return 0;
+	}
+
+	*opcode = op;
+	return (ssize_t)plen;
 }

@@ -84,6 +84,7 @@ static int poll_control(struct ws_client *c)
 	char buf[WS_MAX_CLIENT_FRAME];
 	int op;
 	ssize_t n = ws_recv(c->fd, buf, sizeof(buf), &op);
+	if (n == WS_RECV_CONTROL) return 0;	// ping / pong, handled there
 	if (n < 0) return -1;
 	if (n == 0) return -1;	// clean close
 
@@ -163,6 +164,11 @@ void *ws_client_thread(void *arg)
 	float   *audio = malloc(WS_CLIENT_AUDIO_BLOCK * sizeof(float));
 	int16_t *pcm = malloc(WS_CLIENT_AUDIO_BLOCK * sizeof(int16_t));
 	uint8_t *wf_bins = malloc(WATERFALL_N_BINS);
+
+	// The handshake here, not in the accept loop: a client that says nothing
+	// keeps its own slot only, until HANDSHAKE_MAX_S.
+	if (ws_handshake(c->fd) != 0)
+		goto out;
 
 	if (!raw || !bufA || !bufB || !baseband || !audio || !pcm || !wf_bins)
 		goto out;	// allocation failure: nothing to serve, just exit
@@ -246,5 +252,6 @@ void *ws_client_thread(void *arg)
 out:
 	free(raw); free(bufA); free(bufB);
 	free(baseband); free(audio); free(pcm); free(wf_bins);
+	c->stop = 1;	// tells the accept loop this slot can be reaped
 	return NULL;
 }

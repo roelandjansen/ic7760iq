@@ -8,6 +8,7 @@
 // tool with its own build, but the algorithm is intentionally identical
 // rather than reinvented.
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -121,6 +122,13 @@ void *waterfall_thread(void *arg)
 	int16_t *block = malloc((size_t)WATERFALL_FFT_SIZE * 2 * sizeof(int16_t));
 	uint8_t *scratch = malloc(WATERFALL_N_BINS);
 	uint64_t pos;
+
+	if (!block || !scratch) {
+		fprintf(stderr, "waterfall: out of memory, no waterfall\n");
+		free(block);
+		free(scratch);
+		return NULL;
+	}
 
 	pos = a->bus->head;	// start at "now", not backlog
 

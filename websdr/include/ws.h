@@ -55,9 +55,12 @@ int ws_send(int fd, int opcode, const void *data, size_t len);
 // to the frame's opcode. Returns payload length (>= 0), 0 on a clean
 // WS_OP_CLOSE, -1 on error or a frame exceeding cap.
 //
-// PING is answered with PONG internally and does not return to the
-// caller -- ws_recv loops until a data (TEXT/BINARY) or CLOSE frame.
+// PING is answered with PONG internally; it and PONG return WS_RECV_CONTROL:
+// no data, the connection goes on.
 //
+
+#define WS_RECV_CONTROL (-2)
+
 
 ssize_t ws_recv(int fd, void *buf, size_t cap, int *opcode);
 
