@@ -61,8 +61,9 @@ void iqbus_write(struct iqbus *b, const int16_t *iq, size_t n_samples,
 
 //
 // Consumer (one call site per client thread). Blocks until at least one
-// sample is available past *pos, then copies up to n_samples into dst and
-// advances *pos. Returns the number of samples copied.
+// sample is available past *pos, IQBUS_WAIT_MS at most, then copies up to
+// n_samples into dst and advances *pos. Returns the number of samples copied,
+// 0 when none came (the caller looks at its stop flag and calls again).
 //
 // If *pos has fallen more than IQBUS_CAP_SAMPLES behind head (the feeder
 // has wrapped over it), the read is not serviced from stale data: *pos is
@@ -71,6 +72,8 @@ void iqbus_write(struct iqbus *b, const int16_t *iq, size_t n_samples,
 // (NCO phase is unaffected by a jump, but decimator/filter histories are
 // stale and should be reinitialised) before the next call.
 //
+
+#define IQBUS_WAIT_MS	250
 
 size_t iqbus_read(struct iqbus *b, uint64_t *pos, int16_t *dst,
                    size_t n_samples, int *overrun);

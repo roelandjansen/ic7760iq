@@ -109,9 +109,7 @@ function resample(int16, fromRate, toRate) {
 //
 // Waterfall rendering -- scrolls down one row per received frame, matching
 // the classic WebSDR look. Bin 0 = low edge of the IQ span, bin N-1 = high
-// edge (matches the server's FFT bin order once waterfall.c's TODO FFT
-// step is filled in -- until then this paints whatever bins[] currently
-// holds, which is a flat floor per the current placeholder).
+// edge (the server's FFT bin order, see waterfall.c).
 //
 
 function drawWaterfallRow(bins) {
@@ -172,7 +170,8 @@ function connect() {
 		const type = buf[0];
 
 		if (type === DL_TYPE_AUDIO) {
-			const pcm = new Int16Array(ev.data, 1, (buf.length - 1) / 2);
+			// A copy from byte 1: an Int16Array cannot start at an odd offset
+			const pcm = new Int16Array(ev.data.slice(1));
 			const f32 = resample(pcm, serverAudioRate, ctxRate);
 			workletNode.port.postMessage(f32, [f32.buffer]);
 		} else if (type === DL_TYPE_METER) {

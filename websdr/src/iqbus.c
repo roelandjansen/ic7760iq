@@ -2,8 +2,11 @@
 // Copyright (C) 2026 Roeland (PA3MET)
 // iqbus.c  --  wideband I/Q broadcast ring implementation.
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "iqbus.h"
 
@@ -75,8 +78,22 @@ size_t iqbus_read(struct iqbus *b, uint64_t *pos, int16_t *dst,
 		return 0;
 	}
 
-	while (b->head == *pos)
-		pthread_cond_wait(&b->cond, &b->lock);
+	// Bounded: with the hub silent the caller still gets to look at its stop flag
+	// and its socket.
+	if (b->head == *pos) {
+		struct timespec until;
+		clock_gettime(CLOCK_REALTIME, &until);	// the condvar's clock
+		until.tv_nsec += IQBUS_WAIT_MS * 1000000L;
+		until.tv_sec += until.tv_nsec / 1000000000L;
+		until.tv_nsec %= 1000000000L;
+		int rc = 0;
+		while (b->head == *pos && rc == 0)
+			rc = pthread_cond_timedwait(&b->cond, &b->lock, &until);
+		if (b->head == *pos) {
+			pthread_mutex_unlock(&b->lock);
+			return 0;
+		}
+	}
 
 	size_t avail = (size_t)(b->head - *pos);
 	size_t n = (n_samples < avail) ? n_samples : avail;
